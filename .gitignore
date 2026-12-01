@@ -1,0 +1,30 @@
+# --- Personal Data, Secrets & Generated Outputs (NEVER commit to public GitHub) ---
+.env
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# User runtime state (API keys, Telegram tokens, growth metrics, read/star state, dedup URLs)
+state/
+
+# Private & generated personal workspace content
+inbox/
+drafts/
+digests/
+weekly/
+playbooks/
+knowledge/
+skill-proposals/
+papers/
+
+# Built static dashboard (inlines personal data from the folders above)
+dashboard/index.html
+
+# Personal account configs (tracked templates live in config/*.example.*)
+config/accounts.json
+config/linkedin.json
+config/sources.json
+config/persona.md
+config/preferences.md

@@ -1,0 +1,51 @@
+# ⚡ Personal AI Intelligence & Content Command Center
+
+A **zero-dependency, local-first Python Command Center** for monitoring multi-source intelligence (**X/Twitter, LinkedIn + Inbox, PubMed/EuropePMC, arXiv, GitHub, Hacker News, Engineering Blogs**), drafting human-in-the-loop content, managing AI Agent Skills, exporting LinkedIn Carousels, and resolving academic citations (`APA 7th` + `BibTeX` + Open-Access `PDF`).
+
+- **Zero external Python dependencies** (Python 3.10+ standard library only).
+- **100% Local-First & Private**: Your API keys, DMs, drafts, and notes stay on your machine (`.gitignore` excludes all personal data).
+- **Human-in-the-Loop by Design**: Never auto-posts tweets, LinkedIn comments, or DMs.
+
+---
+
+## ✨ Key Features
+1. **⚡ Today Cockpit**: 5-minute morning routine with Quick Actions, clickable KPIs, conditional attention alerts, Top 5 unread cards, and Quick Publish Queue.
+2. **🔥 Smart Atomic Feed**: Automatically splits digests into independent cards (`⭐ Star`, `✓ Mark Read`, `✍️ Promote to Draft`, `🧠 Save to Knowledge Base`, `🎨 Send to Carousel`, and `📖 Two-Layer Deep Report`).
+3. **📚 Academic Research Tools**: Instant `APA 7th` + `BibTeX` citation resolver (PubMed PMID, arXiv ID, DOI) and one-click Open-Access PDF downloader into `papers/`.
+4. **✍️ Drafts Studio**: Two-variant reply/post switcher (`⚡ Short` vs `🧠 Deep`), original post context banner, live character counter (`280` char X alert), inline editor, New Draft composer (`X`, `LinkedIn`, `General`), and live AI Rewrite.
+5. **🎨 LinkedIn Carousel Studio**: Branded multi-slide visual builder with 3 themes and one-click print-ready PDF export.
+6. **🛠️ Action Lab & Weekly Trend Radar**: Structured project blueprints, tool comparison tables, and step-by-step playbooks.
+7. **🧩 Skills Manager**: Inspect, edit, temporarily disable, or safely delete AI Agent `SKILL.md` files (with trash & restore).
+8. **🤖 Live AI & Mobile Alerts**: Built-in settings panel for **Gemini API** or local **Ollama / KLLM**, **Telegram Bot / Email** notifications, and daily Windows Task Scheduler (`scripts/setup_schedule.ps1`).
+
+---
+
+## 🚀 Quick Start (3 Steps)
+
+### 1. Clone & Launch
+- **Windows:** Double-click `Start-Manager.bat` (or run `python scripts/serve_dashboard.py`)
+- **macOS / Linux:** Run `chmod +x start.sh && ./start.sh`
+
+On first launch, the app automatically copies `config/*.example.*` into `config/` and opens **`http://127.0.0.1:8765`** in your browser!
+
+### 2. Personalize Your Config
+Edit `config/accounts.json`, `config/linkedin.json`, and `config/sources.json` with your own `@handle`, brand tagline, X Lists, and research/GitHub search queries.
+
+### 3. Configure Live AI & Notifications (Optional)
+Open **`⚙️ الإعدادات والأتمتة` (Settings)** inside the Dashboard to add:
+- A free **Gemini API Key** (from Google AI Studio) or local **Ollama** URL
+- Your **Telegram Bot Token & Chat ID** for daily mobile flash briefs
+- Click **🔄 Pull Latest Intel** to fetch fresh papers (`PubMed`, `arXiv`), `GitHub` repos, and `Hacker News` stories immediately!
+
+---
+
+## 🇪🇬 تشغيل سريع بالعربية
+1. نزّل المشروع وشغّل **`Start-Manager.bat`** (على ويندوز) أو **`./start.sh`** (على ماك/لينكس).
+2. عند أول تشغيل، ينشئ البرنامج ملفات الإعدادات تلقائياً من قوالب `config/*.example.*` ويفتح لوحة التحكم على `http://127.0.0.1:8765`.
+3. عدّل اسم حسابك ومجالاتك في `config/accounts.json`، وأضف مفتاح `Gemini API` أو `Telegram Bot` من تبويب **⚙️ الإعدادات** داخل المتصفح.
+4. جميع بياناتك الخاصة، ومفاتيحك، ومسوداتك محمية تماماً داخل `.gitignore` ولا تُرفع أبداً عند نشر الكود.
+
+---
+
+## 📄 License
+Licensed under the **MIT License** — see [LICENSE](LICENSE).

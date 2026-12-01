@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "last_updated": "2026-12-01",
+  "social_search_queries": {
+    "x": [
+      "(\"MCP server\" OR \"AI agent\" OR \"GraphRAG\") min_faves:20"
+    ],
+    "linkedin": [
+      "Agentic AI Production Architecture MCP"
+    ]
+  },
+  "europepmc_queries": [
+    {
+      "domain": "research-nursing",
+      "label": "AI & Clinical Decision Support",
+      "query": "(\"large language model\" AND \"clinical decision support\") AND FIRST_PDATE:[2025-01-01 TO 2026-12-31]"
+    }
+  ],
+  "arxiv_queries": [
+    {
+      "domain": "ai-agents",
+      "label": "AI Agents & GraphRAG",
+      "query": "all:\"LLM agent\" OR all:\"GraphRAG\" AND (cat:cs.AI OR cat:cs.CL)"
+    }
+  ],
+  "github_queries": [
+    {
+      "domain": "ai-agents",
+      "label": "Trending MCP Servers",
+      "query": "mcp-server stars:>100"
+    },
+    {
+      "domain": "automation",
+      "label": "Python AI Agent Workflows",
+      "query": "ai-agent workflow language:Python stars:>200"
+    }
+  ],
+  "hn_queries": [
+    {
+      "domain": "ai-agents",
+      "query": "MCP"
+    }
+  ],
+  "rss_feeds": [
+    {
+      "name": "Simon Willison Weblog",
+      "domain": "ai-agents",
+      "url": "https://simonwillison.net/atom/everything/"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "last_updated": "2026-12-01",
+  "owner_name": "Your Name",
+  "owner_profile_url": "https://www.linkedin.com/in/your-profile/",
+  "saved_posts_url": "https://www.linkedin.com/my-items/saved-posts/",
+  "messaging": {
+    "url": "https://www.linkedin.com/messaging/",
+    "scan_all_unread": true,
+    "privacy_rule": "Never copy private DM details into public post drafts.",
+    "vip_threads": []
+  },
+  "domains": {
+    "ai-agents": {
+      "label_ar": "الذكاء الاصطناعي و AI Agents",
+      "accounts": []
+    },
+    "research-nursing": {
+      "label_ar": "البحث العلمي والمجال التخصصي",
+      "accounts": []
+    },
+    "automation": {
+      "label_ar": "الإنتاجية والأتمتة",
+      "accounts": []
+    }
+  }
+}

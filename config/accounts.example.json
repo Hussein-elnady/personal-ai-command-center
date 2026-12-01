@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "last_updated": "2026-12-01",
+  "owner_handle": "@your_handle",
+  "owner_name": "Your Name",
+  "brand_tagline": "AI, Research & Automation",
+  "muted_accounts": [],
+  "domains": {
+    "ai-agents": {
+      "label_ar": "الذكاء الاصطناعي و AI Agents",
+      "label_en": "AI, Agents & Dev Tools",
+      "color": "#6366f1",
+      "list_url": "",
+      "accounts": [
+        {
+          "handle": "@simonw",
+          "name": "Simon Willison",
+          "priority": "high",
+          "note": "Practical LLM engineering, tools, and workflows"
+        },
+        {
+          "handle": "@GoogleAIStudio",
+          "name": "Google AI Studio",
+          "priority": "high",
+          "note": "Gemini API updates and developer tools"
+        }
+      ]
+    },
+    "research-nursing": {
+      "label_ar": "البحث العلمي والمجال التخصصي",
+      "label_en": "Scientific Research & Domain Expertise",
+      "color": "#10b981",
+      "list_url": "",
+      "accounts": []
+    },
+    "automation": {
+      "label_ar": "الإنتاجية والأتمتة وبناء Workflows",
+      "label_en": "Productivity & Automation",
+      "color": "#f59e0b",
+      "list_url": "",
+      "accounts": [
+        {
+          "handle": "@n8n_io",
+          "name": "n8n",
+          "priority": "high",
+          "note": "Open-source workflow automation and AI agents"
+        }
+      ]
+    }
+  }
+}

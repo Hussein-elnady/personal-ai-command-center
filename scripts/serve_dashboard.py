@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+r"""
+Local interactive web server for Command Center v5 (127.0.0.1:8765).
+Supports:
+- Drafts Studio (create, edit, status update, AI rewrite)
+- Atomic Smart Feed (star, mark read, promote to draft or Knowledge Base)
+- Academic Tools (APA 7th / BibTeX citation resolver + Open-Access PDF download)
+- Live External Intel Sync (PubMed/arXiv/GitHub/HN) & Quick URL Summarizer
+- Skills Manager (approve/install, edit, disable/enable, trash/restore/purge)
+- Accounts, Muted Accounts, Inbox alerts, Growth Metrics, Settings & Telegram/Email
+Zero external dependencies (Python 3.10+ standard library only).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from academic_tools import download_paper_pdf, resolve_citation  # noqa: E402
+from ai_and_notify import (  # noqa: E402
+    call_llm,
+    fetch_url_text,
+    save_settings,
+    send_email,
+    send_telegram,
+)
+from build_dashboard import (  # noqa: E402
+    CONFIG_PATH,
+    DASHBOARD_HTML,
+    DISABLED_SKILLS_DIR,
+    GLOBAL_SKILLS_DIR,
+    GROWTH_METRICS_PATH,
+    ITEMS_STATE_PATH,
+    LINKEDIN_CONFIG_PATH,
+    ROOT,
+    TRASH_SKILLS_DIR,
+    WORKSPACE_SKILLS_DIR,
+    collect_data,
+    load_accounts,
+    load_growth_metrics,
+    load_items_state,
+    load_linkedin_config,
+    parse_frontmatter,
+    render_dashboard_html,
+    serialize_markdown,
+)
+
+HOST = "127.0.0.1"
+PORT = 8765
+ALLOWED_ORIGINS = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
+SOURCES_PATH = ROOT / "config" / "sources.json"
+
+
+def assert_safe_public_url(url: str) -> None:
+    """SSRF Guard: allow only public HTTP/HTTPS hosts; block localhost & private LAN IPs."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("رابط غير صالح (يُسمح فقط بـ http:// أو https://).")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "0.0.0.0") or host.endswith(".local"):
+        raise ValueError("تم حظر الرابط أمنياً (SSRF Guard: لا يُسمح بالعناوين المحلية).")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as exc:
+        raise ValueError(f"تعذر الوصول للنطاق: {host}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            raise ValueError("تم حظر الرابط أمنياً (SSRF Guard: عنوان IP خاص أو محلي).")
+
+
+def resolve_skill_dir(scope: str, state: str, name: str) -> Path:
+    if scope not in ("global", "workspace"):
+        raise ValueError("Invalid scope")
+    if state not in ("active", "disabled", "trashed"):
+        raise ValueError("Invalid state")
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,60}$", name):
+        raise ValueError(f"Invalid skill name: {name}")
+    if state == "active":
+        base = GLOBAL_SKILLS_DIR if scope == "global" else WORKSPACE_SKILLS_DIR
+    elif state == "disabled":
+        base = DISABLED_SKILLS_DIR / scope
+    else:
+        base = TRASH_SKILLS_DIR / scope
+    return base / name
+
+
+def resolve_safe_path(rel_path: str, allowed_folder: str) -> Path:
+    base = (ROOT / allowed_folder).resolve()
+    target = (ROOT / rel_path).resolve()
+    if not str(target).startswith(str(base)) or not target.exists():
+        raise ValueError(f"Invalid path: {rel_path}")
+    return target
+
+
+def sync_static_dashboard() -> dict[str, Any]:
+    data = collect_data()
+    DASHBOARD_HTML.write_text(render_dashboard_html(data), encoding="utf-8")
+    return data
+
+
+def extract_skill_payload(body: str) -> str:
+    marker_match = re.search(
+        r"<!--\s*SKILL_CONTENT_START\s*-->(.*?)<!--\s*SKILL_CONTENT_END\s*-->",
+        body,
+        re.DOTALL,
+    )
+    if marker_match:
+        content = marker_match.group(1).strip()
+        fence = re.match(r"^```(?:markdown|md)?\r?\n(.*?)\r?\n```$", content, re.DOTALL)
+        return fence.group(1).strip() if fence else content
+    return body.strip()
+
+
+def approve_and_install_proposal(target: Path) -> str:
+    text = target.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(text)
+    skill_name = str(meta.get("skill_name", "")).strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,60}$", skill_name):
+        raise ValueError(f"Invalid skill_name in frontmatter: '{skill_name}'")
+
+    proposal_type = str(meta.get("proposal_type", "new_skill")).strip()
+    payload = extract_skill_payload(body)
+    skill_dir = GLOBAL_SKILLS_DIR / skill_name
+    skill_file = skill_dir / "SKILL.md"
+
+    if proposal_type == "upgrade_skill" and skill_file.exists():
+        existing = skill_file.read_text(encoding="utf-8").rstrip()
+        skill_file.write_text(existing + "\n\n" + payload + "\n", encoding="utf-8")
+        msg = f"تم تحديث المهارة العالمية '{skill_name}' بنجاح!"
+    else:
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_file.write_text(payload + "\n", encoding="utf-8")
+        msg = f"تم تثبيت المهارة العالمية '{skill_name}' بنجاح!"
+
+    meta["status"] = "approved"
+    target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+    return msg
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self) -> None:
+        if self.path in ("/", "/index.html"):
+            html_bytes = render_dashboard_html().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.end_headers()
+            self.wfile.write(html_bytes)
+        elif self.path == "/api/data":
+            self.send_json(collect_data())
+        else:
+            self.send_json({"error": "Not found"}, status=404)
+
+    def do_POST(self) -> None:
+        # Strict CSRF / Cross-Origin Protection for local server
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and origin not in ALLOWED_ORIGINS:
+            self.send_json({"error": "Blocked cross-origin request (CSRF Guard)."}, status=403)
+            return
+
+        try:
+            payload = self.read_json()
+
+            # --- New User Profile & Onboarding Setup Wizard ---
+            if self.path == "/api/profile/save":
+                cfg = load_accounts()
+                li_cfg = load_linkedin_config()
+                name = str(payload.get("owner_name", "")).strip()
+                handle = str(payload.get("owner_handle", "")).strip()
+                tagline = str(payload.get("brand_tagline", "")).strip()
+                li_url = str(payload.get("linkedin_url", "")).strip()
+                if handle and not handle.startswith("@"):
+                    handle = "@" + handle
+                if name:
+                    cfg["owner_name"] = name
+                    li_cfg["owner_name"] = name
+                if handle:
+                    cfg["owner_handle"] = handle
+                if tagline:
+                    cfg["brand_tagline"] = tagline
+                if li_url:
+                    li_cfg["owner_profile_url"] = li_url
+                CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                LINKEDIN_CONFIG_PATH.write_text(json.dumps(li_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+                # Optional custom keyword for GitHub / Research
+                gh_kw = str(payload.get("github_keyword", "")).strip()
+                if gh_kw and SOURCES_PATH.exists():
+                    src_cfg = json.loads(SOURCES_PATH.read_text(encoding="utf-8"))
+                    queries = src_cfg.setdefault("github_queries", [])
+                    if not any(q.get("query") == gh_kw for q in queries):
+                        queries.insert(0, {"domain": "ai-agents", "label": "Custom Topic", "query": gh_kw})
+                        SOURCES_PATH.write_text(json.dumps(src_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "تم حفظ هويتك وإعداداتك بنجاح!", "data": data})
+                return
+
+            # --- Atomic Feed Item State (Star / Read) ---
+            if self.path == "/api/items/state":
+                item_id = str(payload.get("id", "")).strip()
+                if not item_id:
+                    raise ValueError("Missing item id")
+                st = load_items_state()
+                cur = st.get(item_id, {})
+                if "starred" in payload:
+                    cur["starred"] = bool(payload["starred"])
+                if "read" in payload:
+                    cur["read"] = bool(payload["read"])
+                st[item_id] = cur
+                ITEMS_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                ITEMS_STATE_PATH.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            # --- Promote Atomic Item -> Draft or Knowledge Base ---
+            if self.path == "/api/items/promote":
+                dest = str(payload.get("dest", "draft"))
+                title = str(payload.get("title", "")).strip()
+                summary = str(payload.get("summary", "")).strip()
+                deep = str(payload.get("deep", "")).strip()
+                url = str(payload.get("url", "")).strip()
+                platform = str(payload.get("platform", "x")).strip().lower()
+                domain = str(payload.get("domain", "research-nursing")).strip()
+                if domain not in ("ai-agents", "research-nursing", "automation"):
+                    domain = "research-nursing"
+                today = datetime.now().strftime("%Y-%m-%d")
+                stamp = datetime.now().strftime("%H%M%S")
+                slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:28] or "item"
+
+                if dest == "knowledge":
+                    target = (ROOT / "knowledge" / domain / f"{today}-{slug}-{stamp}.md").resolve()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    meta = {"title": title, "date": today, "platform": platform, "domain": domain, "source": url}
+                    body = summary + (f"\n\n## تفاصيل أعمق\n{deep}" if deep else "")
+                    target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                    msg = "تم حفظ البطاقة في قاعدة المعرفة بنجاح!"
+                else:
+                    target = (ROOT / "drafts" / f"{today}-{slug}-{stamp}.md").resolve()
+                    meta = {
+                        "title": f"مسودة حول: {title[:65]}",
+                        "date": today,
+                        "platform": "linkedin" if platform in ("research", "linkedin") else "x",
+                        "domain": domain,
+                        "type": "post" if platform in ("research", "linkedin") else "original",
+                        "status": "pending",
+                        "context": title[:160],
+                        "source": url,
+                    }
+                    body = f"فكرة من رصد اليوم:\n\n{summary}\n\n{url}"
+                    target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                    msg = "تم إنشاء مسودة جاهزة في استوديو المسودات!"
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": msg, "data": data})
+                return
+
+            # --- Academic Tools: APA 7th / BibTeX + PDF Download ---
+            if self.path == "/api/academic/cite":
+                q = str(payload.get("query", "")).strip()
+                res = resolve_citation(q)
+                self.send_json({"ok": True, "citation": res})
+                return
+
+            if self.path == "/api/academic/download_pdf":
+                pdf_url = str(payload.get("pdf_url", "")).strip()
+                assert_safe_public_url(pdf_url)
+                title = str(payload.get("title", "paper")).strip()
+                res = download_paper_pdf(pdf_url, title)
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": f"تم تحميل الـ PDF بنجاح: {res['filename']} ({res['size_kb']} KB)", "file": res, "data": data})
+                return
+
+            # --- Live External Sync (PubMed/arXiv/GitHub/HN) ---
+            if self.path == "/api/sync/external":
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT_DIR / "fetch_external_intel.py")],
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                if proc.returncode != 0:
+                    raise ValueError(proc.stderr.strip() or "فشل سحب المصادر الخارجية")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": proc.stdout.strip() or "تم السحب بنجاح!", "data": data})
+                return
+
+            # --- Live AI Rewrite & URL Summarizer ---
+            if self.path == "/api/ai/rewrite":
+                text = str(payload.get("text", "")).strip()
+                style = str(payload.get("style", "short_x")).strip()
+                if not text:
+                    raise ValueError("النص فارغ")
+                style_prompts = {
+                    "short_x": "أعد صياغة النص كتغريدة أو رد طبيعي بشري قصير جداً (أقل من 240 حرفاً!) بنفس اللغة، بدون كليشيهات AI أو إيموجي مبالغ فيها.",
+                    "linkedin": "أعد صياغة النص كمنشور LinkedIn مهني عملي ومقنع باسم حسين النادي (جسر بين المعلوماتية الصحية والـ AI Agents)، بمقدمة خطافة و3 نقاط واضحة وسؤال للنقاش.",
+                    "deep": "طوّر النص ليصبح أكثر عمقاً تقنياً وعلمياً مع الحفاظ على البساطة والوضوح.",
+                }
+                instr = style_prompts.get(style, style_prompts["short_x"])
+                rewritten = call_llm(f"{instr}\n\nالنص الأصلي:\n{text}")
+                self.send_json({"ok": True, "rewritten": rewritten})
+                return
+
+            if self.path == "/api/ai/summarize_url":
+                url = str(payload.get("url", "")).strip()
+                assert_safe_public_url(url)
+                title, page_text = fetch_url_text(url)
+                summary = call_llm(
+                    f"لخّص هذا المحتوى بالعربي الواضح بنظام الطبقتين:\n"
+                    f"1) الفكرة ببساطة في 3 أسطر\n"
+                    f"2) أهم النقاط التقنية/العلمية والخطوات العملية (في نقاط مرتبة)\n\n"
+                    f"العنوان: {title}\nالرابط: {url}\nالمحتوى:\n{page_text}"
+                )
+                self.send_json({"ok": True, "title": title, "summary": summary, "url": url})
+                return
+
+            # --- Settings & Notifications ---
+            if self.path == "/api/settings/save":
+                pub = save_settings(payload)
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "تم حفظ الإعدادات بنجاح!", "settings": pub, "data": data})
+                return
+
+            if self.path == "/api/notify/test":
+                channel = str(payload.get("channel", "telegram")).strip()
+                owner = load_accounts().get("owner_handle", "@your_handle") or "@your_handle"
+                msg_text = str(payload.get("message", "")).strip() or (
+                    f"🚀 رسالة اختبار من Command Center v5 ({owner})\n"
+                    f"الوقت: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
+                    f"التنبيهات مفعّلة وتعمل بنجاح!"
+                )
+                res_msg = send_email("Command Center v5 — Test Brief", msg_text) if channel == "email" else send_telegram(msg_text)
+                self.send_json({"ok": True, "message": res_msg})
+                return
+
+            # --- Growth Metrics Log ---
+            if self.path == "/api/growth/log":
+                gm = load_growth_metrics()
+                platform = str(payload.get("platform", "x")).strip().lower()
+                if payload.get("entry_type") == "post":
+                    gm.setdefault("posts", []).insert(
+                        0,
+                        {
+                            "date": datetime.now().strftime("%Y-%m-%d"),
+                            "platform": platform,
+                            "title": str(payload.get("title", "")).strip(),
+                            "url": str(payload.get("url", "")).strip(),
+                            "views": int(payload.get("views", 0) or 0),
+                            "likes": int(payload.get("likes", 0) or 0),
+                            "comments": int(payload.get("comments", 0) or 0),
+                        },
+                    )
+                else:
+                    gm.setdefault("snapshots", []).insert(
+                        0,
+                        {
+                            "date": datetime.now().strftime("%Y-%m-%d"),
+                            "platform": platform,
+                            "followers": int(payload.get("followers", 0) or 0),
+                            "following": int(payload.get("following", 0) or 0),
+                            "note": str(payload.get("note", "")).strip(),
+                        },
+                    )
+                GROWTH_METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
+                GROWTH_METRICS_PATH.write_text(json.dumps(gm, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "تم حفظ بيانات النمو بنجاح!", "data": data})
+                return
+
+            # --- Drafts ---
+            if self.path == "/api/drafts/create":
+                title = str(payload.get("title", "")).strip()
+                body = str(payload.get("body", "")).strip()
+                if not title or not body:
+                    raise ValueError("العنوان ونص المسودة مطلوبان")
+                platform = str(payload.get("platform", "x")).strip().lower()
+                if platform not in ("x", "linkedin", "general"):
+                    platform = "general"
+                dtype = str(payload.get("type", "original")).strip().lower()
+                domain = str(payload.get("domain", "research-nursing")).strip()
+                today = datetime.now().strftime("%Y-%m-%d")
+                stamp = datetime.now().strftime("%H%M%S")
+                slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:32] or "note"
+                filename = f"{today}-{platform}-{slug}-{stamp}.md"
+                target = (ROOT / "drafts" / filename).resolve()
+                meta = {"title": title, "date": today, "platform": platform, "domain": domain, "type": dtype, "status": "pending"}
+                if str(payload.get("context", "")).strip():
+                    meta["context"] = str(payload.get("context", "")).strip()
+                if str(payload.get("source", "")).strip():
+                    meta["source"] = str(payload.get("source", "")).strip()
+                target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            if self.path == "/api/drafts/update":
+                target = resolve_safe_path(payload["path"], "drafts")
+                meta, body = parse_frontmatter(target.read_text(encoding="utf-8"))
+                if "status" in payload:
+                    if payload["status"] not in ("pending", "approved", "posted", "discarded"):
+                        raise ValueError("Invalid status")
+                    meta["status"] = payload["status"]
+                if "body" in payload:
+                    body = str(payload["body"])
+                target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            # --- Inbox ---
+            if self.path == "/api/inbox/update":
+                target = resolve_safe_path(payload["path"], "inbox")
+                meta, body = parse_frontmatter(target.read_text(encoding="utf-8"))
+                status = payload.get("status", "")
+                if status not in ("open", "done", "archived"):
+                    raise ValueError("Invalid inbox status")
+                meta["status"] = status
+                target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            # --- Proposals ---
+            if self.path == "/api/proposals/action":
+                target = resolve_safe_path(payload["path"], "skill-proposals")
+                action = payload.get("action")
+                if action == "approve":
+                    msg = approve_and_install_proposal(target)
+                elif action == "reject":
+                    meta, body = parse_frontmatter(target.read_text(encoding="utf-8"))
+                    meta["status"] = "rejected"
+                    target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                    msg = "تم رفض المقترح وأرشفته."
+                else:
+                    raise ValueError("Unknown action")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": msg, "data": data})
+                return
+
+            # --- Accounts & Muted ---
+            if self.path == "/api/accounts/add":
+                cfg = load_accounts()
+                domain = payload.get("domain", "")
+                if domain not in cfg.get("domains", {}):
+                    raise ValueError("Invalid domain")
+                handle = str(payload.get("handle", "")).strip()
+                if not handle:
+                    raise ValueError("Handle is required")
+                if not handle.startswith("@"):
+                    handle = "@" + handle
+                accounts = cfg["domains"][domain].setdefault("accounts", [])
+                if any(a.get("handle", "").lower() == handle.lower() for a in accounts):
+                    raise ValueError("الحساب موجود بالفعل في هذا المجال")
+                accounts.append({
+                    "handle": handle,
+                    "name": str(payload.get("name", "")).strip() or handle.lstrip("@"),
+                    "priority": payload.get("priority", "medium"),
+                    "note": str(payload.get("note", "")).strip(),
+                })
+                CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            if self.path == "/api/accounts/remove":
+                cfg = load_accounts()
+                domain = payload.get("domain", "")
+                handle = str(payload.get("handle", "")).strip().lower()
+                if domain in cfg.get("domains", {}):
+                    cfg["domains"][domain]["accounts"] = [
+                        a for a in cfg["domains"][domain].get("accounts", [])
+                        if a.get("handle", "").lower() != handle
+                    ]
+                    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            if self.path == "/api/muted/add":
+                cfg = load_accounts()
+                handle = str(payload.get("handle", "")).strip()
+                if not handle:
+                    raise ValueError("Handle is required")
+                if not handle.startswith("@"):
+                    handle = "@" + handle
+                muted = cfg.setdefault("muted_accounts", [])
+                if not any(m.get("handle", "").lower() == handle.lower() for m in muted):
+                    muted.append({"handle": handle, "reason": str(payload.get("reason", "")).strip()})
+                    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            if self.path == "/api/muted/remove":
+                cfg = load_accounts()
+                handle = str(payload.get("handle", "")).strip().lower()
+                cfg["muted_accounts"] = [m for m in cfg.get("muted_accounts", []) if m.get("handle", "").lower() != handle]
+                CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            # --- Skills Manager ---
+            if self.path == "/api/skills/save":
+                target_dir = resolve_skill_dir(str(payload.get("scope", "")), str(payload.get("state", "")), str(payload.get("name", "")))
+                skill_md = target_dir / "SKILL.md"
+                if not skill_md.exists():
+                    raise ValueError("SKILL.md not found")
+                skill_md.write_text(str(payload.get("content", "")), encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": f"تم حفظ تعديلات '{target_dir.name}' بنجاح!", "data": data})
+                return
+
+            if self.path == "/api/skills/action":
+                scope = str(payload.get("scope", ""))
+                state = str(payload.get("state", ""))
+                name = str(payload.get("name", ""))
+                action = str(payload.get("action", ""))
+                src = resolve_skill_dir(scope, state, name)
+                if not src.exists():
+                    raise ValueError(f"Skill folder not found: {name}")
+                if action == "disable":
+                    dst = resolve_skill_dir(scope, "disabled", name)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    shutil.move(str(src), str(dst))
+                    msg = f"تم تعطيل المهارة '{name}' مؤقتاً."
+                elif action in ("enable", "restore"):
+                    dst = resolve_skill_dir(scope, "active", name)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    shutil.move(str(src), str(dst))
+                    msg = f"تمت إعادة تفعيل المهارة '{name}' بنجاح!"
+                elif action == "trash":
+                    dst = resolve_skill_dir(scope, "trashed", name)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    shutil.move(str(src), str(dst))
+                    msg = f"تم نقل المهارة '{name}' إلى سلة المهملات."
+                elif action == "purge" and state == "trashed":
+                    shutil.rmtree(src)
+                    msg = f"تم الحذف النهائي للمهارة '{name}'."
+                else:
+                    raise ValueError(f"Unsupported skill action: {action}")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": msg, "data": data})
+                return
+
+            self.send_json({"error": "Not found"}, status=404)
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, status=400)
+
+
+def main() -> None:
+    sync_static_dashboard()
+    server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    print(f"Command Center v5 running at http://{HOST}:{PORT}")
+    print("Press Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer stopped.")
+
+
+if __name__ == "__main__":
+    main()

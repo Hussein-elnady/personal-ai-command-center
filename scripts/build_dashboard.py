@@ -1,0 +1,2284 @@
+#!/usr/bin/env python3
+r"""
+Builds the self-contained v3 Command Center HTML Dashboard (dashboard/index.html)
+from Markdown files and JSON configs inside d:\manager.
+Works both as a static offline HTML file AND as a live interactive web app
+when served via scripts/serve_dashboard.py (or Start-Manager.bat).
+Zero external dependencies (Python 3.10+ standard library only).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from academic_tools import PAPERS_DIR, extract_atomic_items  # noqa: E402
+from ai_and_notify import load_public_settings  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT / "config" / "accounts.json"
+LINKEDIN_CONFIG_PATH = ROOT / "config" / "linkedin.json"
+SEEN_URLS_PATH = ROOT / "state" / "seen_urls.json"
+ITEMS_STATE_PATH = ROOT / "state" / "items_state.json"
+GROWTH_METRICS_PATH = ROOT / "state" / "growth_metrics.json"
+DASHBOARD_DIR = ROOT / "dashboard"
+DASHBOARD_HTML = DASHBOARD_DIR / "index.html"
+GLOBAL_SKILLS_DIR = Path.home() / ".gemini" / "config" / "skills"
+WORKSPACE_SKILLS_DIR = ROOT / ".agents" / "skills"
+DISABLED_SKILLS_DIR = ROOT / "state" / "disabled-skills"
+TRASH_SKILLS_DIR = ROOT / "state" / "trash-skills"
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Parse simple YAML-like frontmatter delimited by --- at top of file."""
+    meta: dict[str, Any] = {}
+    body = text
+    match = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?(.*)$", text, re.DOTALL)
+    if not match:
+        return meta, body
+
+    raw_meta, body = match.group(1), match.group(2)
+    for line in raw_meta.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if val.startswith("[") and val.endswith("]"):
+            items = [i.strip().strip('"').strip("'") for i in val[1:-1].split(",") if i.strip()]
+            meta[key] = items
+        else:
+            meta[key] = val.strip('"').strip("'")
+    return meta, body
+
+
+def serialize_markdown(meta: dict[str, Any], body: str) -> str:
+    """Serialize frontmatter dict and body back into a clean Markdown document."""
+    lines = ["---"]
+    for k, v in meta.items():
+        if isinstance(v, list):
+            lines.append(f"{k}: [{', '.join(str(x) for x in v)}]")
+        else:
+            lines.append(f"{k}: {v}")
+    lines.append("---")
+    lines.append("")
+    lines.append(body.strip())
+    lines.append("")
+    return "\n".join(lines)
+
+
+def load_markdown_folder(folder: Path, default_domain: str = "") -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if not folder.exists():
+        return items
+
+    for path in sorted(folder.rglob("*.md"), reverse=True):
+        if path.name.lower() == "readme.md":
+            continue
+        text = path.read_text(encoding="utf-8")
+        meta, body = parse_frontmatter(text)
+        rel_path = path.relative_to(ROOT).as_posix()
+
+        domain = meta.get("domain", default_domain)
+        if not domain and len(path.relative_to(folder).parts) > 1:
+            domain = path.relative_to(folder).parts[0]
+
+        title = meta.get("title", "")
+        if not title:
+            heading = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
+            title = heading.group(1).strip() if heading else path.stem
+
+        items.append(
+            {
+                "id": rel_path,
+                "path": rel_path,
+                "filename": path.name,
+                "title": title,
+                "date": meta.get("date", path.stem if re.match(r"\d{4}-\d{2}-\d{2}", path.stem) else ""),
+                "week": meta.get("week", ""),
+                "domain": domain,
+                "domains": meta.get("domains", [domain] if domain else []),
+                "platform": str(meta.get("platform", "x")).lower(),
+                "status": meta.get("status", "pending"),
+                "sender": meta.get("sender", ""),
+                "priority": meta.get("priority", "medium"),
+                "type": meta.get("type", ""),
+                "context": str(meta.get("context", "")).strip(),
+                "action_type": str(meta.get("action_type", "playbook")).strip(),
+                "proposal_type": meta.get("proposal_type", "new_skill"),
+                "skill_name": meta.get("skill_name", ""),
+                "security_checked": str(meta.get("security_checked", "true")).lower() == "true",
+                "source": meta.get("source", ""),
+                "tags": meta.get("tags", []),
+                "meta": meta,
+                "body": body.strip(),
+            }
+        )
+    return items
+
+
+def load_accounts() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return {"owner_handle": "", "muted_accounts": [], "domains": {}}
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def load_linkedin_config() -> dict[str, Any]:
+    if not LINKEDIN_CONFIG_PATH.exists():
+        return {"owner_name": "", "owner_profile_url": "", "domains": {}}
+    return json.loads(LINKEDIN_CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def load_seen_urls_count() -> int:
+    if not SEEN_URLS_PATH.exists():
+        return 0
+    try:
+        return len(json.loads(SEEN_URLS_PATH.read_text(encoding="utf-8")).get("urls", []))
+    except Exception:
+        return 0
+
+
+def load_items_state() -> dict[str, Any]:
+    if not ITEMS_STATE_PATH.exists():
+        return {}
+    try:
+        return json.loads(ITEMS_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def load_growth_metrics() -> dict[str, Any]:
+    if not GROWTH_METRICS_PATH.exists():
+        return {"snapshots": [], "posts": []}
+    try:
+        return json.loads(GROWTH_METRICS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {"snapshots": [], "posts": []}
+
+
+def load_downloaded_papers() -> list[dict[str, Any]]:
+    if not PAPERS_DIR.exists():
+        return []
+    out = []
+    for p in sorted(PAPERS_DIR.glob("*.pdf"), reverse=True):
+        out.append({"filename": p.name, "size_kb": round(p.stat().st_size / 1024, 1), "path": str(p)})
+    return out
+
+
+def _read_skill_dir(skill_dir: Path, scope: str, state: str) -> dict[str, Any] | None:
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.exists():
+        return None
+    raw = skill_md.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(raw)
+    return {
+        "name": skill_dir.name,
+        "display_name": str(meta.get("name", skill_dir.name)),
+        "description": str(meta.get("description", "")).strip(),
+        "scope": scope,
+        "state": state,
+        "path": str(skill_md),
+        "raw": raw,
+        "body": body.strip(),
+    }
+
+
+def load_installed_skills() -> list[dict[str, Any]]:
+    skills: list[dict[str, Any]] = []
+    sources = [
+        (GLOBAL_SKILLS_DIR, "global", "active"),
+        (WORKSPACE_SKILLS_DIR, "workspace", "active"),
+        (DISABLED_SKILLS_DIR / "global", "global", "disabled"),
+        (DISABLED_SKILLS_DIR / "workspace", "workspace", "disabled"),
+        (TRASH_SKILLS_DIR / "global", "global", "trashed"),
+        (TRASH_SKILLS_DIR / "workspace", "workspace", "trashed"),
+    ]
+    for base_dir, scope, state in sources:
+        if not base_dir.exists():
+            continue
+        for entry in sorted(base_dir.iterdir()):
+            if entry.is_dir():
+                item = _read_skill_dir(entry, scope, state)
+                if item:
+                    skills.append(item)
+    return skills
+
+
+def ensure_initialized() -> None:
+    """First-run bootstrap for new GitHub users: copy *.example.* configs if missing."""
+    import shutil
+
+    cfg_dir = ROOT / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    for src_name, dst_name in [
+        ("accounts.example.json", "accounts.json"),
+        ("linkedin.example.json", "linkedin.json"),
+        ("sources.example.json", "sources.json"),
+        ("persona.example.md", "persona.md"),
+    ]:
+        src = cfg_dir / src_name
+        dst = cfg_dir / dst_name
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+
+
+def collect_data() -> dict[str, Any]:
+    ensure_initialized()
+    accounts_cfg = load_accounts()
+    linkedin_cfg = load_linkedin_config()
+    digests = load_markdown_folder(ROOT / "digests")
+    weekly = load_markdown_folder(ROOT / "weekly")
+    playbooks = load_markdown_folder(ROOT / "playbooks")
+    drafts = load_markdown_folder(ROOT / "drafts")
+    knowledge = load_markdown_folder(ROOT / "knowledge")
+    proposals = load_markdown_folder(ROOT / "skill-proposals")
+    inbox = load_markdown_folder(ROOT / "inbox")
+    installed_skills = load_installed_skills()
+    items_state = load_items_state()
+    atomic_items = extract_atomic_items(digests, items_state)
+    growth_metrics = load_growth_metrics()
+    papers = load_downloaded_papers()
+    public_settings = load_public_settings()
+
+    total_accounts = sum(
+        len(d.get("accounts", [])) for d in accounts_cfg.get("domains", {}).values()
+    ) + sum(
+        len(d.get("accounts", [])) for d in linkedin_cfg.get("domains", {}).values()
+    )
+
+    return {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "accounts_config": accounts_cfg,
+        "linkedin_config": linkedin_cfg,
+        "public_settings": public_settings,
+        "growth_metrics": growth_metrics,
+        "papers": papers,
+        "stats": {
+            "digests": len(digests),
+            "atomic_unread": sum(1 for a in atomic_items if not a.get("read")),
+            "atomic_starred": sum(1 for a in atomic_items if a.get("starred")),
+            "atomic_total": len(atomic_items),
+            "weekly": len(weekly),
+            "playbooks": len(playbooks),
+            "open_inbox": sum(1 for i in inbox if i.get("status", "open") == "open"),
+            "pending_drafts": sum(1 for d in drafts if d.get("status", "pending") == "pending"),
+            "total_drafts": len(drafts),
+            "knowledge": len(knowledge),
+            "pending_proposals": sum(1 for p in proposals if p.get("status", "pending") == "pending"),
+            "total_proposals": len(proposals),
+            "active_skills": sum(1 for s in installed_skills if s.get("state") == "active"),
+            "total_skills": len(installed_skills),
+            "papers": len(papers),
+            "accounts": total_accounts,
+            "muted": len(accounts_cfg.get("muted_accounts", [])),
+            "seen_urls": load_seen_urls_count(),
+        },
+        "atomic_items": atomic_items,
+        "digests": digests,
+        "weekly": weekly,
+        "playbooks": playbooks,
+        "inbox": inbox,
+        "drafts": drafts,
+        "knowledge": knowledge,
+        "proposals": proposals,
+        "installed_skills": installed_skills,
+    }
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Personal AI Command Center v5</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --sidebar: #0f1524;
+      --surface: #131b2e;
+      --surface-2: #1b253d;
+      --border: #253352;
+      --text: #e6edf7;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.16);
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 12px;
+    }
+    body.light {
+      --bg: #f3f6fb;
+      --sidebar: #ffffff;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #dce3ef;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #4f46e5;
+      --accent-soft: rgba(79, 70, 229, 0.1);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Cairo", Tahoma, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    a { color: #818cf8; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    body.light a { color: #4338ca; }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 265px 1fr;
+      min-height: 100vh;
+    }
+    @media (max-width: 920px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar { position: static !important; height: auto !important; border-inline-end: none !important; border-bottom: 1px solid var(--border); }
+    }
+
+    .sidebar {
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--border);
+      padding: 20px 14px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .brand { padding: 4px 8px 12px; border-bottom: 1px solid var(--border); }
+    .brand h1 { margin: 0; font-size: 1.18rem; display: flex; align-items: center; gap: 8px; }
+    .brand p { margin: 4px 0 0; color: var(--muted); font-size: 0.78rem; }
+
+    .nav-list { display: flex; flex-direction: column; gap: 5px; }
+    .nav-btn {
+      width: 100%;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 10px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 0.9rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: 0.15s ease;
+      text-align: right;
+    }
+    .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+    .nav-btn.active { background: var(--accent); color: #fff; }
+    .nav-count {
+      font-size: 0.74rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.12);
+    }
+    .nav-btn:not(.active) .nav-count { background: var(--surface-2); color: var(--muted); }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .main { padding: 24px 26px 64px; max-width: 1120px; width: 100%; margin: 0 auto; }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .topbar h2 { margin: 0; font-size: 1.35rem; }
+    .mode-pill {
+      font-size: 0.78rem;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .mode-pill.live {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: #6ee7b7;
+    }
+    body.light .mode-pill.live { color: #065f46; }
+
+    .btn {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 0.84rem;
+      font-family: inherit;
+      transition: 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-success { background: rgba(16,185,129,0.18); border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
+    .btn-danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+    body.light .btn-success { color: #065f46; }
+    body.light .btn-danger { color: #991b1b; }
+    .btn-sm { padding: 5px 10px; font-size: 0.78rem; }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      transition: 0.15s ease;
+    }
+    .stat-card.clickable { cursor: pointer; }
+    .stat-card.clickable:hover { border-color: var(--accent); transform: translateY(-2px); }
+    .quick-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      align-items: center;
+      justify-content: space-between;
+    }
+    .stat-label { color: var(--muted); font-size: 0.8rem; }
+    .stat-value { font-size: 1.55rem; font-weight: 700; margin-top: 3px; }
+
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+    .input, select, textarea {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-family: inherit;
+      font-size: 0.89rem;
+    }
+    .input { flex: 1; min-width: 210px; }
+    textarea { width: 100%; min-height: 120px; resize: vertical; line-height: 1.65; }
+
+    .cards { display: grid; gap: 15px; }
+    .today-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
+    @media (max-width: 980px) { .today-grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .card-title { margin: 0; font-size: 1.06rem; }
+    .badges, .card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .card-actions {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .badge {
+      font-size: 0.74rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ai-agents { background: rgba(99,102,241,0.18); color: #a5b4fc; border-color: rgba(99,102,241,0.4); }
+    .badge.research-nursing { background: rgba(16,185,129,0.18); color: #6ee7b7; border-color: rgba(16,185,129,0.4); }
+    .badge.automation, .badge.pending { background: rgba(245,158,11,0.18); color: #fcd34d; border-color: rgba(245,158,11,0.4); }
+    .badge.approved, .badge.posted, .badge.done { background: rgba(16,185,129,0.18); color: #6ee7b7; border-color: rgba(16,185,129,0.4); }
+    .badge.discarded, .badge.rejected, .badge.overlimit { background: rgba(239,68,68,0.18); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+    body.light .badge.ai-agents { color: #3730a3; }
+    body.light .badge.research-nursing, body.light .badge.approved, body.light .badge.posted, body.light .badge.done { color: #065f46; }
+    body.light .badge.automation, body.light .badge.pending { color: #92400e; }
+    body.light .badge.discarded, body.light .badge.rejected, body.light .badge.overlimit { color: #991b1b; }
+
+    .md-content h1, .md-content h2, .md-content h3 { margin: 13px 0 7px; }
+    .md-content h2 { font-size: 1.02rem; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+    .md-content h3 { font-size: 0.95rem; color: #a5b4fc; }
+    body.light .md-content h3 { color: #4338ca; }
+    .md-content p { margin: 7px 0; }
+    .md-content ul, .md-content ol { padding-inline-start: 20px; margin: 7px 0; }
+    .md-content li { margin: 4px 0; }
+    .md-content code {
+      background: var(--surface-2);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 0.85em;
+      direction: ltr;
+      unicode-bidi: isolate;
+    }
+    .md-content pre {
+      background: #070b13;
+      color: #e2e8f0;
+      padding: 12px 14px;
+      border-radius: 8px;
+      overflow-x: auto;
+      direction: ltr;
+      text-align: left;
+      font-size: 0.82rem;
+    }
+    .md-content pre code { background: transparent; padding: 0; color: inherit; }
+    .md-content blockquote {
+      margin: 10px 0;
+      padding: 8px 14px;
+      border-inline-start: 3px solid var(--accent);
+      background: var(--surface-2);
+      border-radius: 6px;
+    }
+    .deep-box {
+      margin: 10px 0 16px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-inline-start: 3px solid var(--accent);
+      border-radius: 9px;
+      padding: 8px 14px;
+    }
+    .deep-box summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.88rem;
+      color: #a5b4fc;
+      padding: 3px 0;
+      user-select: none;
+    }
+    body.light .deep-box summary { color: #4338ca; }
+    .deep-box[open] summary {
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px dashed var(--border);
+    }
+    .md-table-wrap { overflow-x: auto; margin: 10px 0; }
+    .md-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+    .md-table th, .md-table td {
+      border: 1px solid var(--border);
+      padding: 8px 11px;
+      text-align: right;
+    }
+    .md-table th { background: var(--surface-2); font-weight: 700; }
+
+    .accounts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 15px; }
+    .account-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 10px;
+      background: var(--surface-2);
+      border-radius: 8px;
+      margin-top: 8px;
+      gap: 8px;
+    }
+    .handle { direction: ltr; font-weight: 600; color: #93c5fd; }
+    body.light .handle { color: #1d4ed8; }
+
+    .inline-form {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 17px;
+      margin-bottom: 16px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+      align-items: end;
+    }
+    .inline-form label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
+    .inline-form input, .inline-form select { width: 100%; }
+
+    .empty {
+      text-align: center;
+      padding: 40px 20px;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 20px;
+      background: var(--accent);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 0.87rem;
+      opacity: 0;
+      pointer-events: none;
+      transition: 0.2s ease;
+      z-index: 999;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>⚡ Command Center</h1>
+        <p id="meta-line">Personal AI Command Center</p>
+      </div>
+
+      <nav class="nav-list" id="nav-list"></nav>
+
+      <div class="sidebar-footer">
+        <span class="mode-pill" id="mode-pill">📄 وضع القراءة</span>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" id="refresh-btn" style="display:none;flex:1;justify-content:center;">🔄 تحديث</button>
+          <button class="btn" id="theme-toggle" style="flex:1;justify-content:center;">🌓 المظهر</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="topbar">
+        <h2 id="page-title">⚡ لوحة اليوم (Today)</h2>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="btn btn-sm" id="toggle-all-deep" onclick="toggleAllDeep()">📖 فتح كل التفاصيل العميقة</button>
+          <span class="badge" id="dedup-badge">🛡️ الروابط المؤرشفة لمنع التكرار: 0</span>
+        </div>
+      </div>
+
+      <section class="toolbar" id="toolbar" style="display:none;">
+        <input type="text" id="search-input" class="input" placeholder="ابحث في العناوين والمحتوى والأبحاث والأدوات..." />
+        <select id="platform-filter">
+          <option value="all">كل المصادر (6 قنوات)</option>
+          <option value="x">𝕏 X (Twitter)</option>
+          <option value="linkedin">in LinkedIn</option>
+          <option value="research">🔬 أبحاث (PubMed / arXiv)</option>
+          <option value="tech">💻 كود ومدونات (GitHub / Tech)</option>
+          <option value="general">📝 عام / مقال</option>
+        </select>
+        <select id="domain-filter">
+          <option value="all">كل المجالات</option>
+          <option value="ai-agents">AI & Agents</option>
+          <option value="research-nursing">البحث العلمي والمعلوماتية الصحية</option>
+          <option value="automation">الإنتاجية والأتمتة</option>
+        </select>
+        <select id="status-filter" style="display:none;">
+          <option value="all">كل الحالات</option>
+          <option value="pending">بانتظار المراجعة (pending)</option>
+          <option value="approved">معتمد (approved)</option>
+          <option value="posted">تم النشر (posted)</option>
+          <option value="discarded">مرفوض/مؤرشف (discarded)</option>
+          <option value="rejected">مرفوض (rejected)</option>
+        </select>
+        <select id="skill-state-filter" style="display:none;">
+          <option value="active">🟢 المهارات المفعّلة (Active)</option>
+          <option value="disabled">⏸️ المهارات المعطّلة مؤقتاً</option>
+          <option value="trashed">🗑️ سلة المهملات (Trash)</option>
+          <option value="all">الكل</option>
+        </select>
+      </section>
+
+      <div id="content"></div>
+    </main>
+  </div>
+
+  <div class="toast" id="toast">تم!</div>
+
+  <script>
+    let DATA = __DASHBOARD_DATA__;
+    const IS_LIVE = location.protocol === "http:" || location.protocol === "https:";
+    let activeTab = "today";
+    let editingDraftPath = null;
+    let editingSkillKey = null;
+    let draftStatusTab = "pending";
+    let feedFilterTab = "unread";
+    let showNewDraftForm = false;
+    let carouselTheme = "indigo";
+    let carouselRawText = "عنوان الـ Carousel الرئيسي\nملخص عملي من رصد اليوم\n---\n1. النقطة الأولى\nاشرح الفكرة الرئيسية في سطرين واضحين.\n---\n2. النقطة الثانية\nأضف مثالاً أو رقماً واقعياً.\n---\nالخلاصة\nخطوة عملية واضحة لمتابعيك.";
+    let citationModalData = null;
+    let quickUrlSummary = null;
+    const selectedVariants = {};
+
+    const DOMAIN_LABELS = {
+      "ai-agents": "AI & Agents",
+      "research-nursing": "المعلوماتية الصحية والبحث",
+      "automation": "الإنتاجية والأتمتة"
+    };
+
+    const TYPE_LABELS = {
+      "reply": "رد ذكي (X)",
+      "original": "تغريدة أصلية",
+      "quote": "اقتباس (X)",
+      "thread": "ثريد (X)",
+      "comment": "تعليق مهني (LinkedIn)",
+      "post": "منشور (LinkedIn)",
+      "dm_reply": "رد رسالة خاصة (DM)",
+      "general": "محتوى / مقال / رسالة"
+    };
+
+    const TAB_TITLES = {
+      "today": "⚡ لوحة اليوم (Today Cockpit)",
+      "feed": "🔥 الخلاصة الذكية بالبطاقات المستقلة (Smart Feed)",
+      "playbooks": "🛠️ مختبر المشاريع والمقارنات (Action Lab)",
+      "carousel": "🎨 استوديو الـ Carousel والانفوجرافيك",
+      "growth": "📈 نمو حسابي وتحليلات المنشورات (My Growth)",
+      "digests": "📰 التقارير الكاملة المجمّعة",
+      "weekly": "🗓️ رادار الاتجاهات وتقويم المحتوى",
+      "inbox": "📩 تنبيهات الرسائل (Inbox)",
+      "drafts": "✍️ مسودات للمراجعة والنشر",
+      "knowledge": "🧠 قاعدة المعرفة (Second Brain)",
+      "skills": "🧩 مهاراتي المثبّتة (Skills Manager)",
+      "proposals": "⚡ مقترحات المهارات والـ MCP",
+      "accounts": "👥 الحسابات والقوائم والكتم",
+      "settings": "⚙️ الإعدادات والذكاء الاصطناعي والأتمتة"
+    };
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function platformBadge(p) {
+      if (p === "linkedin") return `<span class="badge" style="background:rgba(10,102,194,0.22);color:#7dd3fc;border-color:rgba(10,102,194,0.5);">in LinkedIn</span>`;
+      if (p === "research") return `<span class="badge" style="background:rgba(16,185,129,0.2);color:#6ee7b7;border-color:rgba(16,185,129,0.5);">🔬 PubMed / arXiv</span>`;
+      if (p === "tech") return `<span class="badge" style="background:rgba(245,158,11,0.2);color:#fcd34d;border-color:rgba(245,158,11,0.5);">💻 GitHub / Tech</span>`;
+      if (p === "general") return `<span class="badge" style="background:rgba(168,85,247,0.2);color:#d8b4fe;border-color:rgba(168,85,247,0.45);">📝 عام</span>`;
+      return `<span class="badge">𝕏 X</span>`;
+    }
+
+    function parseDraftVariants(body) {
+      const raw = String(body || "");
+      const mShort = raw.match(/<!--\s*VARIANT_SHORT\s*-->([\s\S]*?)<!--\s*END_VARIANT_SHORT\s*-->/);
+      const mDeep = raw.match(/<!--\s*VARIANT_DEEP\s*-->([\s\S]*?)<!--\s*END_VARIANT_DEEP\s*-->/);
+      if (mShort && mDeep) {
+        return { hasVariants: true, short: mShort[1].trim(), deep: mDeep[1].trim() };
+      }
+      return { hasVariants: false, short: raw.trim(), deep: raw.trim() };
+    }
+
+    function getActiveDraftText(it) {
+      const v = parseDraftVariants(it.body);
+      if (!v.hasVariants) return v.short;
+      const choice = selectedVariants[it.path] || "short";
+      return choice === "deep" ? v.deep : v.short;
+    }
+
+    function charCountBadge(it, customText = null) {
+      const text = customText !== null ? customText : getActiveDraftText(it);
+      const len = String(text || "").trim().length;
+      if ((it.platform || "x") === "x" && it.type !== "thread") {
+        const over = len > 280;
+        return `<span class="badge ${over ? "overlimit" : ""}" title="حد التغريدة العادية على X هو 280 حرف">${len} / 280 حرف${over ? " ⚠️" : ""}</span>`;
+      }
+      return `<span class="badge">${len} حرف</span>`;
+    }
+
+    function renderMarkdown(md) {
+      if (!md) return "";
+      let text = escapeHtml(md);
+      text = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => `<pre><code>${code}</code></pre>`);
+      text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+      text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      text = text.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+
+      const lines = text.split(/\r?\n/);
+      let out = [];
+      let inUl = false;
+      let inPre = false;
+      let tableRows = [];
+
+      function flushTable() {
+        if (!tableRows.length) return;
+        const parsed = tableRows.map(r => r.replace(/^\||\|$/g, "").split("|").map(c => c.trim()));
+        if (parsed.length >= 2) {
+          const head = parsed[0].map(h => `<th>${h}</th>`).join("");
+          const bodyRows = parsed.slice(1).filter(r => !r.every(c => /^[-:\s]+$/.test(c)));
+          const bodyHtml = bodyRows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("");
+          out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${head}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
+        }
+        tableRows = [];
+      }
+
+      for (const line of lines) {
+        if (line.includes("<pre>")) inPre = true;
+        if (inPre) {
+          out.push(line);
+          if (line.includes("</pre>")) inPre = false;
+          continue;
+        }
+        const trimmed = line.trim();
+        if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+          if (inUl) { out.push("</ul>"); inUl = false; }
+          tableRows.push(trimmed);
+          continue;
+        } else {
+          flushTable();
+        }
+        if (/^:::deep(?:\s+(.*))?$/.test(trimmed)) {
+          if (inUl) { out.push("</ul>"); inUl = false; }
+          const customTitle = trimmed.replace(/^:::deep\s*/, "").trim() || "📖 التقرير التفصيلي + خطوات التطبيق والأرقام والأكواد";
+          out.push(`<details class="deep-box"><summary>${customTitle}</summary><div class="deep-body">`);
+          continue;
+        }
+        if (trimmed === ":::") {
+          if (inUl) { out.push("</ul>"); inUl = false; }
+          out.push(`</div></details>`);
+          continue;
+        }
+        if (/^[-*]\s+/.test(trimmed)) {
+          if (!inUl) { out.push("<ul>"); inUl = true; }
+          out.push(`<li>${trimmed.replace(/^[-*]\s+/, "")}</li>`);
+          continue;
+        } else if (inUl) {
+          out.push("</ul>");
+          inUl = false;
+        }
+        if (trimmed === "---") out.push(`<hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />`);
+        else if (trimmed.startsWith("### ")) out.push(`<h3>${trimmed.slice(4)}</h3>`);
+        else if (trimmed.startsWith("## ")) out.push(`<h2>${trimmed.slice(3)}</h2>`);
+        else if (trimmed.startsWith("# ")) out.push(`<h1>${trimmed.slice(2)}</h1>`);
+        else if (trimmed.startsWith("&gt; ")) out.push(`<blockquote>${trimmed.slice(5)}</blockquote>`);
+        else if (trimmed === "") out.push("");
+        else out.push(`<p>${line}</p>`);
+      }
+      flushTable();
+      if (inUl) out.push("</ul>");
+      return out.join("\n");
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function copyText(txt, msg = "تم النسخ للحافظة!") {
+      navigator.clipboard.writeText(txt).then(() => showToast(msg));
+    }
+
+    async function apiPost(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "حدث خطأ غير متوقع");
+      if (data.data) DATA = data.data;
+      renderSidebar();
+      render();
+      return data;
+    }
+
+    async function refreshData() {
+      if (!IS_LIVE) return;
+      const res = await fetch("/api/data");
+      DATA = await res.json();
+      renderSidebar();
+      render();
+      showToast("تم تحديث البيانات!");
+    }
+
+    function renderSidebar() {
+      const s = DATA.stats;
+      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
+      const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      document.getElementById("meta-line").textContent = `${ownerHandle} • تحديث ${DATA.generated_at}`;
+      document.getElementById("dedup-badge").textContent = `🛡️ الروابط المؤرشفة لمنع التكرار: ${s.seen_urls || 0} • مكتوم: ${s.muted || 0}`;
+
+      const navItems = [
+        { id: "today", label: "⚡ اليوم (Today)", count: (s.open_inbox || 0) + (s.pending_drafts || 0) },
+        { id: "feed", label: "🔥 الخلاصة الذكية (بطاقات)", count: s.atomic_unread || 0 },
+        { id: "playbooks", label: "🛠️ مختبر المشاريع والمقارنات", count: s.playbooks || 0 },
+        { id: "drafts", label: "✍️ مسودات للمراجعة", count: s.pending_drafts || 0 },
+        { id: "carousel", label: "🎨 استوديو الـ Carousel", count: "PDF" },
+        { id: "growth", label: "📈 نمو حسابي وتحليلاته", count: (DATA.growth_metrics && DATA.growth_metrics.posts ? DATA.growth_metrics.posts.length : 0) },
+        { id: "weekly", label: "🗓️ رادار الاتجاهات والتقويم", count: s.weekly || 0 },
+        { id: "inbox", label: "📩 تنبيهات الرسائل (Inbox)", count: s.open_inbox || 0 },
+        { id: "digests", label: "📰 التقارير الكاملة", count: s.digests || 0 },
+        { id: "knowledge", label: "🧠 قاعدة المعرفة", count: s.knowledge || 0 },
+        { id: "skills", label: "🧩 مهاراتي المثبّتة", count: s.active_skills || 0 },
+        { id: "proposals", label: "⚡ مقترحات المهارات", count: s.pending_proposals || 0 },
+        { id: "accounts", label: "👥 الحسابات والكتم", count: s.accounts || 0 },
+        { id: "settings", label: "⚙️ الإعدادات والأتمتة", count: s.papers || 0 }
+      ];
+
+      document.getElementById("nav-list").innerHTML = navItems.map(n => `
+        <button class="nav-btn ${activeTab === n.id ? "active" : ""}" onclick="switchTab('${n.id}')">
+          <span>${n.label}</span>
+          <span class="nav-count">${n.count}</span>
+        </button>
+      `).join("");
+    }
+
+    window.switchTab = function(tab) {
+      activeTab = tab;
+      editingDraftPath = null;
+      editingSkillKey = null;
+      if (tab === "proposals") {
+        document.getElementById("status-filter").value = "pending";
+      } else if (tab === "drafts") {
+        document.getElementById("status-filter").value = "all";
+      }
+      renderSidebar();
+      render();
+    };
+
+    function filterItems(items) {
+      const q = document.getElementById("search-input").value.trim().toLowerCase();
+      const plat = document.getElementById("platform-filter").value;
+      const dom = document.getElementById("domain-filter").value;
+      const st = document.getElementById("status-filter").value;
+
+      return items.filter(it => {
+        if (plat !== "all" && (it.platform || "x") !== plat) return false;
+        if (dom !== "all") {
+          const doms = [it.domain, ...(it.domains || [])].filter(Boolean);
+          if (!doms.includes(dom)) return false;
+        }
+        if ((activeTab === "drafts" || activeTab === "proposals") && st !== "all") {
+          if ((it.status || "pending") !== st) return false;
+        }
+        if (q) {
+          const hay = `${it.title} ${it.body} ${(it.tags || []).join(" ")} ${it.source} ${it.sender || ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderToday() {
+      const s = DATA.stats;
+      const openInbox = (DATA.inbox || []).filter(i => (i.status || "open") === "open");
+      const pendingProposals = (DATA.proposals || []).filter(p => (p.status || "pending") === "pending");
+      const unreadFeed = (DATA.atomic_items || []).filter(i => !i.read).slice(0, 5);
+      const starredFeed = (DATA.atomic_items || []).filter(i => i.starred).slice(0, 3);
+      const pendingDrafts = (DATA.drafts || []).filter(d => (d.status || "pending") === "pending").slice(0, 4);
+      const topPlaybooks = (DATA.playbooks || []).slice(0, 3);
+      const gm = DATA.growth_metrics || { snapshots: [] };
+      const liSnap = (gm.snapshots || []).find(x => x.platform === "linkedin");
+      const xSnap = (gm.snapshots || []).find(x => x.platform === "x");
+
+      const quickBar = `
+        <div class="quick-bar">
+          <div style="font-size:0.88rem;font-weight:700;color:var(--muted);">⚡ روتين الـ 5 دقائق الصباحي — إجراءات فورية:</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${IS_LIVE ? `<button class="btn btn-sm btn-primary" onclick="syncExternalNow()">🔄 اسحب الجديد الآن</button>` : ""}
+            <button class="btn btn-sm btn-success" onclick="showNewDraftForm=true;switchTab('drafts');">➕ مسودة جديدة</button>
+            <button class="btn btn-sm" onclick="switchTab('carousel')">🎨 استوديو الـ Carousel</button>
+            <button class="btn btn-sm" onclick="feedFilterTab='research';switchTab('feed');">📚 جلب مرجع APA</button>
+          </div>
+        </div>
+      `;
+
+      const kpis = `
+        <div class="stats-grid">
+          <div class="stat-card clickable" onclick="feedFilterTab='unread';switchTab('feed');">
+            <div class="stat-label">🔥 بطاقات غير مقروءة</div>
+            <div class="stat-value">${s.atomic_unread || 0}</div>
+          </div>
+          <div class="stat-card clickable" onclick="draftStatusTab='pending';switchTab('drafts');">
+            <div class="stat-label">✍️ مسودات جاهزة للنشر</div>
+            <div class="stat-value">${s.pending_drafts || 0}</div>
+          </div>
+          <div class="stat-card clickable" onclick="switchTab('proposals');">
+            <div class="stat-label">⚡ مقترحات مهارات معلّقة</div>
+            <div class="stat-value">${s.pending_proposals || 0}</div>
+          </div>
+          <div class="stat-card clickable" onclick="switchTab('playbooks');">
+            <div class="stat-label">🛠️ مشاريع Action Lab</div>
+            <div class="stat-value">${s.playbooks || 0}</div>
+          </div>
+          <div class="stat-card clickable" onclick="switchTab('growth');">
+            <div class="stat-label">📈 نمو LinkedIn & X</div>
+            <div class="stat-value" style="font-size:1.15rem;margin-top:8px;">in ${liSnap ? liSnap.followers : "—"} • 𝕏 ${xSnap ? xSnap.followers : "—"}</div>
+          </div>
+        </div>
+      `;
+
+      // Conditional Attention Banner (only shown if Inbox alerts OR Pending Skill Proposals exist)
+      let attentionBanner = "";
+      if (openInbox.length || pendingProposals.length) {
+        const inboxRows = openInbox.map(it => `
+          <div class="account-item">
+            <div>
+              <strong>📩 ${escapeHtml(it.title)}</strong>
+              <span class="badge discarded" style="margin-inline-start:6px;">${it.priority === "high" ? "عاجل" : "رسالة"}</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              ${it.source ? `<a href="${escapeHtml(it.source)}" target="_blank" class="btn btn-sm btn-primary">فتح ↗</a>` : ""}
+              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateInboxStatus('${escapeHtml(it.path)}', 'done')">✅ تم</button>` : ""}
+            </div>
+          </div>
+        `).join("");
+
+        const propRows = pendingProposals.map(p => `
+          <div class="account-item">
+            <div>
+              <strong>⚡ مقترح مهارة: <code>${escapeHtml(p.skill_name || p.title)}</code></strong>
+              <span class="badge pending" style="margin-inline-start:6px;">بانتظار الاعتماد</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn btn-sm" onclick="switchTab('proposals')">مراجعة</button>
+              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${escapeHtml(p.path)}', 'approve')">⚡ اعتماد وتثبيت</button>` : ""}
+            </div>
+          </div>
+        `).join("");
+
+        attentionBanner = `
+          <div class="card" style="margin-bottom:16px;border-color:rgba(245,158,11,0.55);">
+            <div class="card-header" style="margin-bottom:6px;">
+              <h3 class="card-title">🔔 يحتاج قرارك الآن (${openInbox.length + pendingProposals.length})</h3>
+            </div>
+            ${inboxRows}${propRows}
+          </div>
+        `;
+      }
+
+      const feedPanel = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">🔥 أهم 5 بطاقات غير مقروءة</h3>
+            <button class="btn btn-sm" onclick="feedFilterTab='unread';switchTab('feed');">عرض الكل (${s.atomic_unread || 0})</button>
+          </div>
+          ${unreadFeed.length ? unreadFeed.map(it => `
+            <div class="account-item" style="flex-direction:column;align-items:stretch;">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+                <strong style="font-size:0.88rem;">${escapeHtml(it.title)}</strong>
+                ${platformBadge(it.platform)}
+              </div>
+              <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
+                ${IS_LIVE ? `
+                  <button class="btn btn-sm ${it.starred ? "btn-primary" : ""}" onclick="toggleItemState('${it.id}', 'starred', ${!it.starred})">${it.starred ? "⭐" : "☆"}</button>
+                  <button class="btn btn-sm" onclick="toggleItemState('${it.id}', 'read', true)">✓ مقروء</button>
+                  <button class="btn btn-sm" onclick="promoteItem('${it.id}', 'draft')">✍️ لمسودة</button>
+                ` : ""}
+                ${it.url ? `<a href="${escapeHtml(it.url)}" target="_blank" class="btn btn-sm btn-primary">المصدر ↗</a>` : ""}
+              </div>
+            </div>
+          `).join("") : `<p style="color:var(--muted);">ممتاز! قرأت كل البطاقات الجديدة 🎉</p>`}
+        </div>
+      `;
+
+      const draftsPanel = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">✍️ طابور النشر السريع (جاهز الآن)</h3>
+            <button class="btn btn-sm" onclick="draftStatusTab='pending';switchTab('drafts');">كل المسودات (${s.pending_drafts})</button>
+          </div>
+          ${pendingDrafts.length ? pendingDrafts.map(it => `
+            <div class="account-item" style="flex-direction:column;align-items:stretch;">
+              <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap;">
+                <strong style="font-size:0.88rem;">${escapeHtml(it.title)}</strong>
+                <div class="badges">${platformBadge(it.platform)}${charCountBadge(it)}</div>
+              </div>
+              <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
+                <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ وفتح المصدر ↗</button>
+                <button class="btn btn-sm" onclick="sendToCarouselByPath('${escapeHtml(it.path)}')">🎨 Carousel</button>
+                ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>` : ""}
+              </div>
+            </div>
+          `).join("") : `<p style="color:var(--muted);">لا توجد مسودات معلّقة حالياً.</p>`}
+        </div>
+      `;
+
+      const playbooksMini = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">🛠️ أبرز مشاريع وأدلة Action Lab</h3>
+            <button class="btn btn-sm btn-primary" onclick="switchTab('playbooks')">فتح المختبر (${s.playbooks || 0})</button>
+          </div>
+          ${topPlaybooks.length ? topPlaybooks.map(pb => `
+            <div class="account-item">
+              <strong style="font-size:0.86rem;">${escapeHtml(pb.title)}</strong>
+              <span class="badge ai-agents">${pb.action_type === "project" ? "🚀 مشروع" : (pb.action_type === "comparison" ? "⚖️ مقارنة" : "📋 دليل")}</span>
+            </div>
+          `).join("") : `<p style="color:var(--muted);">لا توجد أدلة عملية بعد.</p>`}
+        </div>
+      `;
+
+      const starredAndPlanMini = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">⭐ مفضلتك وخطة الأسبوع المختصرة</h3>
+            <button class="btn btn-sm" onclick="switchTab('weekly')">فتح الرادار والتقويم</button>
+          </div>
+          ${starredFeed.length ? starredFeed.map(st => `
+            <div class="account-item">
+              <span style="font-size:0.85rem;">⭐ ${escapeHtml(st.title)}</span>
+              ${st.url ? `<a href="${escapeHtml(st.url)}" target="_blank" class="btn btn-sm">فتح ↗</a>` : ""}
+            </div>
+          `).join("") : `
+            <div class="account-item" style="flex-direction:column;align-items:flex-start;">
+              <strong style="font-size:0.86rem;">🎯 تركيز الأسبوع (W48):</strong>
+              <span style="font-size:0.83rem;color:var(--muted);">1) Clinical Ontologies + FHIR RAG • 2) أمان الـ Ambient AI والجرعات • 3) النماذج الطبية المحلية</span>
+              <span style="font-size:0.8rem;color:#a5b4fc;margin-top:4px;">اضغط ☆ على أي بطاقة مهمة لتظهر هنا دائماً في مفضلتك.</span>
+            </div>
+          `}
+        </div>
+      `;
+
+      const ownerHandle = (DATA.accounts_config && DATA.accounts_config.owner_handle) || "";
+      const needsSetup = !ownerHandle || ownerHandle === "@your_handle";
+      const setupWizard = (IS_LIVE && needsSetup) ? `
+        <form class="card" style="margin-bottom:16px;border-color:var(--accent);" onsubmit="saveProfileForm(event, 'wiz')">
+          <h3 class="card-title" style="margin-bottom:8px;">🚀 أهلاً بك! معالج الإعداد السريع (خطوة واحدة بدون تعديل أي ملف JSON)</h3>
+          <p style="font-size:0.85rem;color:var(--muted);margin-top:0;">أدخل بياناتك الأساسية ليتم تخصيص الداشبورد والـ Carousel ومصادر الرصد باسمك وهويتك فوراً:</p>
+          <div class="inline-form" style="border:none;padding:0;margin-bottom:8px;">
+            <div><label>الاسم</label><input id="wiz-name" placeholder="مثال: Ahmed Ali" required /></div>
+            <div><label>حساب X (@handle)</label><input id="wiz-handle" placeholder="@your_handle" required /></div>
+            <div><label>التخصص / الشعار (Tagline)</label><input id="wiz-tagline" placeholder="AI, Research & Automation" required /></div>
+            <div><label>رابط LinkedIn (اختياري)</label><input id="wiz-li" placeholder="https://www.linkedin.com/in/..." /></div>
+            <div><button type="submit" class="btn btn-primary" style="width:100%;">✨ حفظ والبدء الآن</button></div>
+          </div>
+        </form>
+      ` : "";
+
+      return setupWizard + quickBar + kpis + attentionBanner + `<div class="today-grid">${feedPanel}${draftsPanel}</div>` + `<div class="today-grid">${playbooksMini}${starredAndPlanMini}</div>`;
+    }
+
+    function renderDrafts() {
+      const allDrafts = DATA.drafts || [];
+      const counts = {
+        pending: allDrafts.filter(d => (d.status || "pending") === "pending").length,
+        approved: allDrafts.filter(d => d.status === "approved").length,
+        posted: allDrafts.filter(d => d.status === "posted").length,
+        discarded: allDrafts.filter(d => d.status === "discarded").length,
+        all: allDrafts.length
+      };
+
+      const statusBar = `
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:16px;">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button class="btn btn-sm ${draftStatusTab === "pending" ? "btn-primary" : ""}" onclick="setDraftStatusTab('pending')">⏳ بانتظار المراجعة (${counts.pending})</button>
+            <button class="btn btn-sm ${draftStatusTab === "approved" ? "btn-primary" : ""}" onclick="setDraftStatusTab('approved')">✅ معتمد (${counts.approved})</button>
+            <button class="btn btn-sm ${draftStatusTab === "posted" ? "btn-primary" : ""}" onclick="setDraftStatusTab('posted')">🚀 تم النشر (${counts.posted})</button>
+            <button class="btn btn-sm ${draftStatusTab === "discarded" ? "btn-primary" : ""}" onclick="setDraftStatusTab('discarded')">🗑️ مرفوض (${counts.discarded})</button>
+            <button class="btn btn-sm ${draftStatusTab === "all" ? "btn-primary" : ""}" onclick="setDraftStatusTab('all')">الكل (${counts.all})</button>
+          </div>
+          ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="toggleNewDraftForm()">${showNewDraftForm ? "✕ إغلاق المحرر" : "➕ مسودة جديدة (X / LinkedIn / عام)"}</button>` : ""}
+        </div>
+      `;
+
+      const newForm = (IS_LIVE && showNewDraftForm) ? `
+        <form class="card" style="margin-bottom:18px;" onsubmit="createNewDraft(event)">
+          <h3 class="card-title" style="margin-bottom:12px;">➕ إنشاء مسودة جديدة</h3>
+          <div class="inline-form" style="border:none;padding:0;margin-bottom:10px;">
+            <div>
+              <label>المنصة</label>
+              <select id="nd-platform" onchange="updateNewDraftCounter()">
+                <option value="x">𝕏 X (Twitter)</option>
+                <option value="linkedin">in LinkedIn</option>
+                <option value="general">📝 عام / مقال / رسالة</option>
+              </select>
+            </div>
+            <div>
+              <label>النوع</label>
+              <select id="nd-type" onchange="updateNewDraftCounter()">
+                <option value="original">تغريدة / منشور أصلي</option>
+                <option value="reply">رد / تعليق</option>
+                <option value="post">منشور LinkedIn</option>
+                <option value="thread">ثريد</option>
+                <option value="general">محتوى / رسالة عامة</option>
+              </select>
+            </div>
+            <div>
+              <label>المجال</label>
+              <select id="nd-domain">
+                <option value="research-nursing">المعلوماتية الصحية والبحث</option>
+                <option value="ai-agents">AI & Agents</option>
+                <option value="automation">الإنتاجية والأتمتة</option>
+              </select>
+            </div>
+            <div><label>العنوان</label><input id="nd-title" placeholder="عنوان مختصر للمسودة..." required /></div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+            <div><label style="font-size:0.78rem;color:var(--muted);">سياق المنشور الأصلي (اختياري)</label><input id="nd-context" class="input" style="width:100%;" placeholder="بترد على إيه؟ (سطر واحد)" /></div>
+            <div><label style="font-size:0.78rem;color:var(--muted);">رابط المصدر (اختياري)</label><input id="nd-source" class="input" style="width:100%;" placeholder="https://..." /></div>
+          </div>
+          <label style="font-size:0.78rem;color:var(--muted);display:flex;justify-content:space-between;margin-bottom:4px;">
+            <span>نص المسودة</span>
+            <span id="nd-counter" class="badge">0 / 280 حرف</span>
+          </label>
+          <textarea id="nd-body" required oninput="updateNewDraftCounter()" placeholder="اكتب فكرتك هنا..."></textarea>
+          <div style="margin-top:10px;display:flex;gap:8px;">
+            <button type="submit" class="btn btn-primary">💾 حفظ المسودة</button>
+            <button type="button" class="btn" onclick="toggleNewDraftForm()">إلغاء</button>
+          </div>
+        </form>
+      ` : "";
+
+      const baseItems = draftStatusTab === "all"
+        ? allDrafts
+        : allDrafts.filter(d => (d.status || "pending") === draftStatusTab);
+      const items = filterItems(baseItems);
+      if (!items.length) return statusBar + newForm + `<div class="empty">لا توجد مسودات في هذا القسم حالياً.</div>`;
+
+      return statusBar + newForm + `<div class="cards">${items.map((it, idx) => {
+        const isEditing = editingDraftPath === it.path;
+        const variants = parseDraftVariants(it.body);
+        const curVar = selectedVariants[it.path] || "short";
+        const activeText = variants.hasVariants ? (curVar === "deep" ? variants.deep : variants.short) : variants.short;
+
+        const domainBadges = (it.domains || []).filter(Boolean).map(d =>
+          `<span class="badge ${d}">${DOMAIN_LABELS[d] || d}</span>`
+        ).join("");
+        const typeBadge = it.type ? `<span class="badge">${TYPE_LABELS[it.type] || it.type}</span>` : "";
+
+        const contextBox = it.context ? `
+          <div style="background:var(--surface-2);border-inline-start:3px solid var(--amber);padding:7px 12px;border-radius:6px;margin-bottom:10px;font-size:0.84rem;color:var(--muted);">
+            <strong style="color:var(--text);">📌 سياق المنشور الأصلي:</strong> ${escapeHtml(it.context)}
+          </div>
+        ` : "";
+
+        const variantToggle = (!isEditing && variants.hasVariants) ? `
+          <div style="display:flex;gap:6px;margin-bottom:10px;">
+            <button class="btn btn-sm ${curVar === "short" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'short')">⚡ قصير وسريع</button>
+            <button class="btn btn-sm ${curVar === "deep" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'deep')">🧠 تحليلي أعمق</button>
+          </div>
+        ` : "";
+
+        const bodyHtml = isEditing
+          ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+               <span style="font-size:0.8rem;color:var(--muted);">تعديل النص مباشرة</span>
+               <span id="edit-counter-${idx}">${charCountBadge(it, it.body)}</span>
+             </div>
+             <textarea id="draft-editor-${idx}" oninput="updateEditCounter(${idx}, '${it.platform || "x"}', '${it.type || ""}')">${escapeHtml(it.body)}</textarea>
+             <div style="margin-top:8px;display:flex;gap:8px;">
+               <button class="btn btn-sm btn-primary" onclick="saveDraftEdit('${escapeHtml(it.path)}', ${idx})">💾 حفظ التعديل</button>
+               <button class="btn btn-sm" onclick="cancelDraftEdit()">إلغاء</button>
+             </div>`
+          : `${variantToggle}<div class="md-content">${renderMarkdown(activeText)}</div>`;
+
+        const liveControls = IS_LIVE ? `
+          <button class="btn btn-sm" onclick="startDraftEdit('${escapeHtml(it.path)}')">✏️ تعديل</button>
+          <button class="btn btn-sm" onclick="aiRewriteDraft('${escapeHtml(it.path)}', '${(it.platform || "x") === "linkedin" ? "linkedin" : "short_x"}')">🪄 إعادة صياغة بالـ AI</button>
+          <button class="btn btn-sm" onclick="sendToCarouselByPath('${escapeHtml(it.path)}')">🎨 لـ Carousel</button>
+          <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'approved')">✅ اعتماد</button>
+          <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>
+          <button class="btn btn-sm btn-danger" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'discarded')">🗑️ رفض</button>
+        ` : "";
+
+        return `
+          <article class="card">
+            <div class="card-header">
+              <h2 class="card-title">${escapeHtml(it.title)}</h2>
+              <div class="badges">
+                ${platformBadge(it.platform)}
+                ${typeBadge}
+                ${charCountBadge(it, activeText)}
+                ${domainBadges}
+                <span class="badge ${it.status || "pending"}">${it.status || "pending"}</span>
+              </div>
+            </div>
+            ${contextBox}
+            ${bodyHtml}
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ ${variants.hasVariants ? (curVar === "deep" ? "(التحليلي)" : "(القصير)") : ""} وفتح المصدر ↗</button>
+              <button class="btn btn-sm" onclick="copyByPath('${escapeHtml(it.path)}')">📋 نسخ فقط</button>
+              ${liveControls}
+            </div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    function renderInbox() {
+      const items = filterItems(DATA.inbox || []);
+      if (!items.length) return `<div class="empty">لا توجد تنبيهات رسائل حالياً.</div>`;
+
+      return `<div class="cards">${items.map(it => {
+        const prioBadge = it.priority === "high"
+          ? `<span class="badge discarded">🔥 أولوية عالية</span>`
+          : `<span class="badge">متوسطة</span>`;
+        const statusCls = it.status === "done" ? "done" : (it.status === "archived" ? "discarded" : "pending");
+        const liveBtns = IS_LIVE ? `
+          <button class="btn btn-sm btn-success" onclick="updateInboxStatus('${escapeHtml(it.path)}', 'done')">✅ تم التنفيذ</button>
+          <button class="btn btn-sm" onclick="updateInboxStatus('${escapeHtml(it.path)}', 'archived')">📦 أرشفة</button>
+        ` : "";
+
+        return `
+          <article class="card">
+            <div class="card-header">
+              <h2 class="card-title">${escapeHtml(it.title)}</h2>
+              <div class="badges">
+                ${platformBadge(it.platform)}
+                ${prioBadge}
+                ${it.sender ? `<span class="badge">👤 ${escapeHtml(it.sender)}</span>` : ""}
+                <span class="badge ${statusCls}">${escapeHtml(it.status || "open")}</span>
+              </div>
+            </div>
+            <div class="md-content">${renderMarkdown(it.body)}</div>
+            <div class="card-actions">
+              ${it.source ? `<a href="${escapeHtml(it.source)}" target="_blank" class="btn btn-sm btn-primary">فتح المحادثة ↗</a>` : ""}
+              ${liveBtns}
+            </div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    function renderSkills() {
+      const q = document.getElementById("search-input").value.trim().toLowerCase();
+      const stateFilter = document.getElementById("skill-state-filter").value;
+      const items = (DATA.installed_skills || []).filter(sk => {
+        if (stateFilter !== "all" && sk.state !== stateFilter) return false;
+        if (q) {
+          const hay = `${sk.name} ${sk.display_name} ${sk.description} ${sk.body}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if (!items.length) return `<div class="empty">لا توجد مهارات في هذا التصنيف حالياً.</div>`;
+
+      return `<div class="cards">${items.map((sk, idx) => {
+        const key = `${sk.scope}:${sk.state}:${sk.name}`;
+        const isEditing = editingSkillKey === key;
+        const scopeBadge = sk.scope === "global"
+          ? `<span class="badge ai-agents">🌍 عالمية (كل المشاريع)</span>`
+          : `<span class="badge research-nursing">📁 مشروع d:\\manager</span>`;
+        const stateBadge = sk.state === "active"
+          ? `<span class="badge approved">🟢 مفعّلة</span>`
+          : (sk.state === "disabled" ? `<span class="badge pending">⏸️ معطّلة مؤقتاً</span>` : `<span class="badge discarded">🗑️ في سلة المهملات</span>`);
+
+        const bodyHtml = isEditing
+          ? `<textarea id="skill-editor-${idx}" style="min-height:240px;direction:ltr;text-align:left;font-family:Consolas,monospace;font-size:0.84rem;">${escapeHtml(sk.raw)}</textarea>
+             <div style="margin-top:8px;display:flex;gap:8px;">
+               <button class="btn btn-sm btn-primary" onclick="saveSkillEdit('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', ${idx})">💾 حفظ SKILL.md</button>
+               <button class="btn btn-sm" onclick="cancelSkillEdit()">إلغاء</button>
+             </div>`
+          : `<p style="color:var(--muted);margin-top:0;">${escapeHtml(sk.description || "—")}</p>
+             <details style="margin-top:8px;">
+               <summary style="cursor:pointer;color:#a5b4fc;font-size:0.86rem;">عرض محتوى SKILL.md الكامل</summary>
+               <div class="md-content" style="margin-top:10px;">${renderMarkdown(sk.body)}</div>
+             </details>`;
+
+        let liveBtns = "";
+        if (IS_LIVE) {
+          if (sk.state === "active") {
+            liveBtns = `
+              <button class="btn btn-sm" onclick="startSkillEdit('${escapeHtml(key)}')">✏️ تعديل SKILL.md</button>
+              <button class="btn btn-sm" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'disable')">⏸️ تعطيل مؤقت</button>
+              <button class="btn btn-sm btn-danger" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
+            `;
+          } else if (sk.state === "disabled") {
+            liveBtns = `
+              <button class="btn btn-sm btn-success" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'enable')">▶️ إعادة تفعيل</button>
+              <button class="btn btn-sm" onclick="startSkillEdit('${escapeHtml(key)}')">✏️ تعديل</button>
+              <button class="btn btn-sm btn-danger" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
+            `;
+          } else if (sk.state === "trashed") {
+            liveBtns = `
+              <button class="btn btn-sm btn-success" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'restore')">♻️ استرجاع وتفعيل</button>
+              <button class="btn btn-sm btn-danger" onclick="purgeSkill('${sk.scope}', '${escapeHtml(sk.name)}')">❌ حذف نهائي</button>
+            `;
+          }
+        }
+
+        return `
+          <article class="card">
+            <div class="card-header">
+              <h2 class="card-title"><code>${escapeHtml(sk.name)}</code></h2>
+              <div class="badges">${scopeBadge}${stateBadge}</div>
+            </div>
+            ${bodyHtml}
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary" onclick="copyText('استخدم مهارة ${escapeHtml(sk.name)} لتنفيذ: ', 'تم نسخ أمر الاستدعاء! الصقه في الشات')">📋 نسخ أمر الاستخدام</button>
+              ${liveBtns}
+            </div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    function renderProposals() {
+      const items = filterItems(DATA.proposals);
+      if (!items.length) return `<div class="empty">لا توجد مقترحات مهارات حالياً.</div>`;
+
+      const pLabels = {
+        "new_skill": "مهارة جديدة",
+        "upgrade_skill": "تحسين مهارة حالية",
+        "mcp_integration": "تكامل MCP + مهارة"
+      };
+
+      return `<div class="cards">${items.map(it => {
+        const pType = pLabels[it.proposal_type] || "مهارة جديدة";
+        const secBadge = it.security_checked ? `<span class="badge approved">🛡️ مفحوص أمنياً</span>` : "";
+        const liveBtns = IS_LIVE && it.status !== "approved"
+          ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${escapeHtml(it.path)}', 'approve')">⚡ اعتماد وتثبيت عالمياً</button>
+             <button class="btn btn-sm btn-danger" onclick="handleProposal('${escapeHtml(it.path)}', 'reject')">❌ رفض</button>`
+          : `<button class="btn btn-sm btn-primary" onclick="copyText('اعتمد مقترح المهارة: ${escapeHtml(it.filename)}', 'تم نسخ أمر الاعتماد!')">📋 نسخ أمر الاعتماد</button>`;
+
+        return `
+          <article class="card">
+            <div class="card-header">
+              <h2 class="card-title">${escapeHtml(it.title)}</h2>
+              <div class="badges">
+                ${platformBadge(it.platform)}
+                <span class="badge">${pType}</span>
+                ${it.skill_name ? `<span class="badge"><code>${escapeHtml(it.skill_name)}</code></span>` : ""}
+                ${secBadge}
+                <span class="badge ${it.status || "pending"}">${it.status || "pending"}</span>
+              </div>
+            </div>
+            <div class="md-content">${renderMarkdown(it.body)}</div>
+            <div class="card-actions">
+              ${liveBtns}
+              ${it.source ? `<a href="${escapeHtml(it.source)}" target="_blank" class="btn btn-sm">المصدر ↗</a>` : ""}
+            </div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    function renderSmartFeed() {
+      const all = DATA.atomic_items || [];
+      const counts = {
+        unread: all.filter(i => !i.read).length,
+        starred: all.filter(i => i.starred).length,
+        research: all.filter(i => i.is_research).length,
+        all: all.length
+      };
+
+      const quickTools = IS_LIVE ? `
+        <div class="today-grid" style="margin-bottom:14px;">
+          <form class="card" style="padding:12px 14px;" onsubmit="quickSummarizeUrl(event)">
+            <div style="font-size:0.86rem;font-weight:700;margin-bottom:6px;">🔗 تلخيص فوري لأي رابط بالـ AI</div>
+            <div style="display:flex;gap:6px;">
+              <input id="quick-url-input" class="input" placeholder="الصق رابط مقال أو GitHub أو ورقة علمية..." required />
+              <button type="submit" class="btn btn-sm btn-primary">🪄 لخّص الآن</button>
+            </div>
+          </form>
+          <form class="card" style="padding:12px 14px;" onsubmit="quickResolveCitation(event)">
+            <div style="font-size:0.86rem;font-weight:700;margin-bottom:6px;">📚 استخراج مرجع APA 7th + BibTeX + PDF</div>
+            <div style="display:flex;gap:6px;">
+              <input id="quick-cite-input" class="input" placeholder="أدخل PMID أو arXiv ID أو DOI أو رابط..." required />
+              <button type="submit" class="btn btn-sm btn-success">📚 جلب المرجع</button>
+            </div>
+          </form>
+        </div>
+      ` : "";
+
+      const summaryPanel = quickUrlSummary ? `
+        <div class="card" style="margin-bottom:14px;border-color:var(--accent);">
+          <div class="card-header">
+            <h3 class="card-title">🪄 ملخص الرابط الفوري: ${escapeHtml(quickUrlSummary.title)}</h3>
+            <button class="btn btn-sm" onclick="quickUrlSummary=null;render();">✕ إغلاق</button>
+          </div>
+          <div class="md-content">${renderMarkdown(quickUrlSummary.summary)}</div>
+        </div>
+      ` : "";
+
+      const citePanel = citationModalData ? `
+        <div class="card" style="margin-bottom:14px;border-color:var(--green);">
+          <div class="card-header">
+            <h3 class="card-title">📚 المرجع الأكاديمي الجاهز: ${escapeHtml(citationModalData.title)}</h3>
+            <button class="btn btn-sm" onclick="citationModalData=null;render();">✕ إغلاق</button>
+          </div>
+          <div style="background:var(--surface-2);padding:10px 12px;border-radius:8px;margin-bottom:8px;direction:ltr;text-align:left;font-size:0.86rem;">
+            <strong>APA 7th:</strong><br/>${escapeHtml(citationModalData.apa7)}
+          </div>
+          <pre style="margin:6px 0;font-size:0.79rem;"><code>${escapeHtml(citationModalData.bibtex)}</code></pre>
+          <div class="card-actions">
+            <button class="btn btn-sm btn-primary" onclick="copyText(citationModalData.apa7, 'تم نسخ مرجع APA 7th!')">📋 نسخ APA 7th</button>
+            <button class="btn btn-sm" onclick="copyText(citationModalData.bibtex, 'تم نسخ BibTeX!')">📋 نسخ BibTeX</button>
+            ${citationModalData.pdf_url && IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="downloadPaperPdf(citationModalData.pdf_url, citationModalData.title)">📥 تحميل PDF إلى papers/</button>` : ""}
+            ${citationModalData.pdf_url ? `<a href="${escapeHtml(citationModalData.pdf_url)}" target="_blank" class="btn btn-sm">فتح PDF ↗</a>` : `<span class="badge">لا يتوفر PDF مفتوح مباشر</span>`}
+          </div>
+        </div>
+      ` : "";
+
+      const filterBar = `
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px;">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button class="btn btn-sm ${feedFilterTab==="unread"?"btn-primary":""}" onclick="feedFilterTab='unread';render();">⏳ غير مقروء (${counts.unread})</button>
+            <button class="btn btn-sm ${feedFilterTab==="starred"?"btn-primary":""}" onclick="feedFilterTab='starred';render();">⭐ المفضلة (${counts.starred})</button>
+            <button class="btn btn-sm ${feedFilterTab==="research"?"btn-primary":""}" onclick="feedFilterTab='research';render();">🔬 أبحاث علمية (${counts.research})</button>
+            <button class="btn btn-sm ${feedFilterTab==="all"?"btn-primary":""}" onclick="feedFilterTab='all';render();">الكل (${counts.all})</button>
+          </div>
+          ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="syncExternalNow()">🔄 اسحب الجديد الآن (PubMed / arXiv / GitHub)</button>` : ""}
+        </div>
+      `;
+
+      let base = all;
+      if (feedFilterTab === "unread") base = all.filter(i => !i.read);
+      else if (feedFilterTab === "starred") base = all.filter(i => i.starred);
+      else if (feedFilterTab === "research") base = all.filter(i => i.is_research);
+
+      const q = document.getElementById("search-input").value.trim().toLowerCase();
+      const plat = document.getElementById("platform-filter").value;
+      const dom = document.getElementById("domain-filter").value;
+      const items = base.filter(it => {
+        if (plat !== "all" && (it.platform || "x") !== plat) return false;
+        if (dom !== "all" && !(it.domains || [it.domain]).includes(dom)) return false;
+        if (q && !`${it.title} ${it.summary_md} ${it.deep_md} ${it.url}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      if (!items.length) return quickTools + summaryPanel + citePanel + filterBar + `<div class="empty">لا توجد بطاقات مطابقة في هذا التصنيف.</div>`;
+
+      return quickTools + summaryPanel + citePanel + filterBar + `<div class="cards">${items.map(it => {
+        const resIds = it.research_ids || {};
+        const citeQuery = resIds.pmid || resIds.arxiv || resIds.doi || "";
+        const deepBlock = it.deep_md ? `
+          <details class="deep-box">
+            <summary>📖 التقرير التفصيلي + خطوات التطبيق والأرقام والأكواد</summary>
+            <div class="md-content">${renderMarkdown(it.deep_md)}</div>
+          </details>
+        ` : "";
+        return `
+          <article class="card" style="${it.read ? "opacity:0.74;" : ""}">
+            <div class="card-header">
+              <h2 class="card-title">${escapeHtml(it.title)}</h2>
+              <div class="badges">
+                ${platformBadge(it.platform)}
+                ${it.starred ? `<span class="badge pending">⭐ مفضلة</span>` : ""}
+                ${it.date ? `<span class="badge">📅 ${escapeHtml(it.date)}</span>` : ""}
+              </div>
+            </div>
+            <div class="md-content">${renderMarkdown(it.summary_md)}</div>
+            ${deepBlock}
+            <div class="card-actions">
+              ${IS_LIVE ? `
+                <button class="btn btn-sm ${it.starred ? "btn-primary" : ""}" onclick="toggleItemState('${it.id}', 'starred', ${!it.starred})">${it.starred ? "⭐ محفوظة" : "☆ مفضلة"}</button>
+                <button class="btn btn-sm" onclick="toggleItemState('${it.id}', 'read', ${!it.read})">${it.read ? "↩️ غير مقروء" : "✓ تم القراءة"}</button>
+                <button class="btn btn-sm" onclick="promoteItem('${it.id}', 'draft')">✍️ حوّل لمسودة</button>
+                <button class="btn btn-sm" onclick="promoteItem('${it.id}', 'knowledge')">🧠 لقاعدة المعرفة</button>
+                <button class="btn btn-sm" onclick="sendItemToCarousel('${it.id}')">🎨 لـ Carousel</button>
+              ` : ""}
+              ${citeQuery && IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="resolveCitationByQuery('${escapeHtml(citeQuery)}')">📚 APA 7th & PDF</button>` : ""}
+              ${it.url ? `<a href="${escapeHtml(it.url)}" target="_blank" class="btn btn-sm btn-primary">المصدر ↗</a>` : ""}
+            </div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    function renderCarouselStudio() {
+      const themes = {
+        indigo: { bg: "linear-gradient(135deg,#0f172a 0%,#1e1b4b 100%)", text: "#f8fafc", accent: "#818cf8", border: "#312e81" },
+        emerald: { bg: "linear-gradient(135deg,#06241f 0%,#064e3b 100%)", text: "#ecfdf5", accent: "#34d399", border: "#065f46" },
+        light: { bg: "linear-gradient(135deg,#ffffff 0%,#f1f5f9 100%)", text: "#0f172a", accent: "#4f46e5", border: "#cbd5e1" }
+      };
+      const t = themes[carouselTheme] || themes.indigo;
+      const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
+      const draftOptions = (DATA.drafts || []).map((d, i) => `<option value="d:${i}">${escapeHtml(d.title)}</option>`).join("");
+      const pbOptions = (DATA.playbooks || []).map((p, i) => `<option value="p:${i}">[Playbook] ${escapeHtml(p.title)}</option>`).join("");
+
+      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
+      const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      return `
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <select onchange="loadIntoCarousel(this.value)" style="max-width:300px;">
+                <option value="">📥 استيراد سريع من مسودة أو دليل...</option>
+                ${draftOptions}${pbOptions}
+              </select>
+              <button class="btn btn-sm ${carouselTheme==="indigo"?"btn-primary":""}" onclick="carouselTheme='indigo';render();">🌌 Indigo Tech</button>
+              <button class="btn btn-sm ${carouselTheme==="emerald"?"btn-primary":""}" onclick="carouselTheme='emerald';render();">🏥 Clinical Emerald</button>
+              <button class="btn btn-sm ${carouselTheme==="light"?"btn-primary":""}" onclick="carouselTheme='light';render();">📄 Clean Light</button>
+            </div>
+            <button class="btn btn-primary" onclick="exportCarouselPdf()">🖨️ تصدير PDF جاهز لـ LinkedIn (${slides.length} شرائح)</button>
+          </div>
+          <label style="font-size:0.8rem;color:var(--muted);display:block;margin-bottom:4px;">اكتب محتوى الشرائح وافصل بين كل شريحة والتانية بـ <code>---</code> في سطر مستقل:</label>
+          <textarea id="carousel-textarea" style="min-height:170px;" oninput="carouselRawText=this.value;renderCarouselPreview();">${escapeHtml(carouselRawText)}</textarea>
+        </div>
+        <div id="carousel-preview-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px;">
+          ${slides.map((sl, i) => {
+            const lines = sl.split("\n");
+            const heading = lines[0] || "";
+            const rest = lines.slice(1).join("\n");
+            return `
+              <div style="aspect-ratio:1/1;background:${t.bg};color:${t.text};border:1px solid ${t.border};border-radius:14px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
+                <div style="display:flex;justify-content:space-between;font-size:0.75rem;opacity:0.8;">
+                  <span>${escapeHtml(ownerHandle)}</span>
+                  <span style="color:${t.accent};font-weight:700;">${i + 1} / ${slides.length}</span>
+                </div>
+                <div>
+                  <h3 style="margin:0 0 10px;font-size:1.15rem;color:${t.accent};line-height:1.4;">${escapeHtml(heading)}</h3>
+                  <div style="font-size:0.9rem;line-height:1.65;white-space:pre-line;">${escapeHtml(rest)}</div>
+                </div>
+                <div style="font-size:0.74rem;opacity:0.75;border-top:1px solid ${t.border};padding-top:8px;">${escapeHtml(brandTag)}</div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    }
+
+    function renderGrowth() {
+      const gm = DATA.growth_metrics || { snapshots: [], posts: [] };
+      const xSnap = (gm.snapshots || []).find(s => s.platform === "x");
+      const liSnap = (gm.snapshots || []).find(s => s.platform === "linkedin");
+      const postedCount = (DATA.drafts || []).filter(d => d.status === "posted").length;
+
+      const kpis = `
+        <div class="stats-grid">
+          <div class="stat-card"><div class="stat-label">𝕏 متابعو X</div><div class="stat-value">${xSnap ? xSnap.followers : "—"}</div></div>
+          <div class="stat-card"><div class="stat-label">in متابعو LinkedIn</div><div class="stat-value">${liSnap ? liSnap.followers : "—"}</div></div>
+          <div class="stat-card"><div class="stat-label">🚀 مسودات تم نشرها</div><div class="stat-value">${postedCount}</div></div>
+          <div class="stat-card"><div class="stat-label">📄 أبحاث PDF محمّلة</div><div class="stat-value">${(DATA.papers || []).length}</div></div>
+        </div>
+      `;
+
+      const logForm = IS_LIVE ? `
+        <form class="inline-form" onsubmit="logGrowthPost(event)">
+          <div><label>المنصة</label><select id="gp-platform"><option value="linkedin">in LinkedIn</option><option value="x">𝕏 X</option></select></div>
+          <div><label>عنوان المنشور</label><input id="gp-title" placeholder="ملخص المنشور..." required /></div>
+          <div><label>المشاهدات</label><input id="gp-views" type="number" value="0" /></div>
+          <div><label>الإعجابات</label><input id="gp-likes" type="number" value="0" /></div>
+          <div><label>التعليقات</label><input id="gp-comments" type="number" value="0" /></div>
+          <div><button type="submit" class="btn btn-primary" style="width:100%;">➕ تسجيل منشور</button></div>
+        </form>
+      ` : "";
+
+      const postsTable = (gm.posts || []).length ? `
+        <div class="card">
+          <h3 class="card-title" style="margin-bottom:10px;">📊 أداء أحدث منشوراتك على X و LinkedIn</h3>
+          <div class="md-table-wrap">
+            <table class="md-table">
+              <thead><tr><th>التاريخ</th><th>المنصة</th><th>المنشور</th><th>👁️ مشاهدات</th><th>❤️ إعجابات</th><th>💬 تعليقات</th></tr></thead>
+              <tbody>
+                ${gm.posts.map(p => `<tr><td>${escapeHtml(p.date)}</td><td>${platformBadge(p.platform)}</td><td>${p.url ? `<a href="${escapeHtml(p.url)}" target="_blank">${escapeHtml(p.title)}</a>` : escapeHtml(p.title)}</td><td>${p.views}</td><td>${p.likes}</td><td>${p.comments}</td></tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : `<div class="empty">لا توجد منشورات مسجلة بعد في سجل النمو.</div>`;
+
+      return kpis + logForm + postsTable;
+    }
+
+    function renderSettings() {
+      const s = DATA.public_settings || {};
+      const papers = DATA.papers || [];
+      return `
+        <div class="today-grid">
+          <form class="card" onsubmit="saveSettingsForm(event)">
+            <h3 class="card-title" style="margin-bottom:12px;">🤖 إعدادات الذكاء الاصطناعي الحي داخل الداشبورد</h3>
+            <div style="display:grid;gap:10px;">
+              <div>
+                <label style="font-size:0.8rem;color:var(--muted);">المزود النشط</label>
+                <select id="set-provider" style="width:100%;">
+                  <option value="gemini" ${s.ai_provider==="gemini"?"selected":""}>Gemini API (Google AI Studio — سريع ومجاني)</option>
+                  <option value="local" ${s.ai_provider==="local"?"selected":""}>نموذج محلي (Ollama / KLLM / OpenAI-Compatible)</option>
+                </select>
+              </div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Gemini API Key ${s.has_gemini_api_key ? "✅ (محفوظ)" : ""}</label><input id="set-gemini-key" class="input" style="width:100%;" value="${escapeHtml(s.gemini_api_key || "")}" placeholder="AIza..." /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Gemini Model</label><input id="set-gemini-model" class="input" style="width:100%;" value="${escapeHtml(s.gemini_model || "gemini-2.5-flash")}" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Local Base URL (Ollama / KLLM)</label><input id="set-local-url" class="input" style="width:100%;" value="${escapeHtml(s.local_base_url || "http://127.0.0.1:11434/v1")}" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Local Model Name</label><input id="set-local-model" class="input" style="width:100%;" value="${escapeHtml(s.local_model || "qwen2.5:14b")}" /></div>
+              <hr style="border:none;border-top:1px solid var(--border);" />
+              <h3 class="card-title" style="margin:0;">📲 إشعارات الموبايل (Telegram & Email)</h3>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Bot Token ${s.has_telegram_bot_token ? "✅" : ""}</label><input id="set-tg-token" class="input" style="width:100%;" value="${escapeHtml(s.telegram_bot_token || "")}" placeholder="123456:ABC-DEF..." /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Chat ID</label><input id="set-tg-chat" class="input" style="width:100%;" value="${escapeHtml(s.telegram_chat_id || "")}" placeholder="123456789" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">البريد المستلم (Email To — اختياري)</label><input id="set-email-to" class="input" style="width:100%;" value="${escapeHtml(s.email_to || "")}" placeholder="you@gmail.com" /></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                ${IS_LIVE ? `<button type="submit" class="btn btn-primary">💾 حفظ الإعدادات</button>
+                <button type="button" class="btn btn-success" onclick="testNotify('telegram')">📲 اختبار Telegram</button>
+                <button type="button" class="btn" onclick="testNotify('email')">📧 اختبار Email</button>` : `<span class="badge">افتح عبر Start-Manager.bat للتعديل</span>`}
+              </div>
+            </div>
+          </form>
+
+          <div style="display:flex;flex-direction:column;gap:16px;">
+            <form class="card" onsubmit="saveProfileForm(event, 'prof')">
+              <h3 class="card-title" style="margin-bottom:10px;">👤 هويتي وإعدادات البروفايل (بدون تعديل ملفات JSON)</h3>
+              <div style="display:grid;gap:8px;">
+                <div><label style="font-size:0.8rem;color:var(--muted);">الاسم</label><input id="prof-name" class="input" style="width:100%;" value="${escapeHtml((DATA.accounts_config && DATA.accounts_config.owner_name) || "")}" placeholder="Your Name" /></div>
+                <div><label style="font-size:0.8rem;color:var(--muted);">حساب X (@handle)</label><input id="prof-handle" class="input" style="width:100%;" value="${escapeHtml((DATA.accounts_config && DATA.accounts_config.owner_handle) || "")}" placeholder="@your_handle" /></div>
+                <div><label style="font-size:0.8rem;color:var(--muted);">التخصص / شعار الـ Carousel</label><input id="prof-tagline" class="input" style="width:100%;" value="${escapeHtml((DATA.accounts_config && DATA.accounts_config.brand_tagline) || "")}" placeholder="AI & Knowledge Command Center" /></div>
+                <div><label style="font-size:0.8rem;color:var(--muted);">رابط LinkedIn</label><input id="prof-li" class="input" style="width:100%;" value="${escapeHtml((DATA.linkedin_config && DATA.linkedin_config.owner_profile_url) || "")}" placeholder="https://www.linkedin.com/in/..." /></div>
+                <div><label style="font-size:0.8rem;color:var(--muted);">كلمة بحث مخصصة لـ GitHub (اختياري)</label><input id="prof-gh" class="input" style="width:100%;" placeholder="مثال: ai-agent stars:>50" /></div>
+                ${IS_LIVE ? `<button type="submit" class="btn btn-primary" style="margin-top:4px;">💾 حفظ الهوية</button>` : ""}
+              </div>
+            </form>
+
+            <div class="card">
+              <h3 class="card-title" style="margin-bottom:8px;">🔄 التشغيل الذاتي والجدولة اليومية</h3>
+              <p style="font-size:0.86rem;color:var(--muted);">يمكنك سحب أحدث الأبحاث ومشاريع GitHub فوراً، أو تفعيل مهمة Windows المجدولة لتعمل تلقائياً كل يوم الساعة 8:00 صباحاً وترسل لك الملخص على Telegram.</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+                ${IS_LIVE ? `<button class="btn btn-primary" onclick="syncExternalNow()">🔄 اسحب الأبحاث والكود الآن</button>` : ""}
+                <button class="btn" onclick="copyText('powershell -ExecutionPolicy Bypass -File d:\\\\manager\\\\scripts\\\\setup_schedule.ps1', 'تم نسخ أمر تفعيل الجدولة اليومية!')">📋 نسخ أمر جدولة Windows 8:00 AM</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3 class="card-title" style="margin-bottom:8px;">📄 مكتبة ملفات الـ PDF المحمّلة (<code>d:\\manager\\papers\\</code>)</h3>
+              ${papers.length ? papers.map(p => `<div class="account-item"><span>📄 ${escapeHtml(p.filename)}</span><span class="badge">${p.size_kb} KB</span></div>`).join("") : `<p style="color:var(--muted);font-size:0.86rem;">لم يتم تحميل ملفات PDF بعد. اضغط «📚 APA 7th & PDF» على أي بطاقة بحث في الخلاصة الذكية لتحميلها.</p>`}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderPlaybooks() {
+      const items = filterItems(DATA.playbooks || []);
+      if (!items.length) return `<div class="empty">لا توجد مشاريع أو مقارنات مطابقة حالياً.</div>`;
+      const actionLabels = {
+        "project": "🚀 مشروع عملي جاهز للتنفيذ",
+        "comparison": "⚖️ مقارنة أدوات ونماذج",
+        "playbook": "📋 دليل تطبيق خطوة بخطوة"
+      };
+      return `<div class="cards">${items.map(it => {
+        const domainBadges = (it.domains || []).filter(Boolean).map(d =>
+          `<span class="badge ${d}">${DOMAIN_LABELS[d] || d}</span>`
+        ).join("");
+        const actBadge = `<span class="badge ai-agents">${actionLabels[it.action_type] || "📋 دليل عملي"}</span>`;
+        return `
+          <article class="card">
+            <div class="card-header">
+              <h2 class="card-title">${escapeHtml(it.title)}</h2>
+              <div class="badges">
+                ${actBadge}
+                ${domainBadges}
+                ${it.date ? `<span class="badge">📅 ${escapeHtml(it.date)}</span>` : ""}
+              </div>
+            </div>
+            <div class="md-content">${renderMarkdown(it.body)}</div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    let allDeepOpen = false;
+    window.toggleAllDeep = function() {
+      allDeepOpen = !allDeepOpen;
+      document.querySelectorAll("details.deep-box").forEach(el => { el.open = allDeepOpen; });
+      document.getElementById("toggle-all-deep").textContent = allDeepOpen
+        ? "📁 طي كل التفاصيل العميقة"
+        : "📖 فتح كل التفاصيل العميقة";
+    };
+
+    function renderGenericList(items, emptyMsg) {
+      const filtered = filterItems(items);
+      if (!filtered.length) return `<div class="empty">${emptyMsg}</div>`;
+      return `<div class="cards">${filtered.map(it => {
+        const domainBadges = (it.domains || []).filter(Boolean).map(d =>
+          `<span class="badge ${d}">${DOMAIN_LABELS[d] || d}</span>`
+        ).join("");
+        return `
+          <article class="card">
+            <div class="card-header">
+              <h2 class="card-title">${escapeHtml(it.title)}</h2>
+              <div class="badges">
+                ${activeTab !== "weekly" ? platformBadge(it.platform) : ""}
+                ${domainBadges}
+                ${it.date ? `<span class="badge">📅 ${escapeHtml(it.date)}</span>` : ""}
+              </div>
+            </div>
+            <div class="md-content">${renderMarkdown(it.body)}</div>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+
+    function renderAccounts() {
+      const domains = DATA.accounts_config.domains || {};
+      const muted = DATA.accounts_config.muted_accounts || [];
+
+      const addForm = IS_LIVE ? `
+        <form class="inline-form" onsubmit="addAccount(event)">
+          <div>
+            <label>المجال (X)</label>
+            <select id="acc-domain">
+              <option value="ai-agents">AI & Agents</option>
+              <option value="research-nursing">المعلوماتية الصحية والبحث</option>
+              <option value="automation">الإنتاجية والأتمتة</option>
+            </select>
+          </div>
+          <div><label>الحساب (@handle)</label><input id="acc-handle" placeholder="@username" required /></div>
+          <div><label>الاسم</label><input id="acc-name" placeholder="Display Name" /></div>
+          <div><label>الأولوية</label><select id="acc-priority"><option value="high">high</option><option value="medium">medium</option></select></div>
+          <div><label>ملاحظة</label><input id="acc-note" placeholder="وصف مختصر..." /></div>
+          <div><button type="submit" class="btn btn-primary" style="width:100%;">➕ إضافة حساب</button></div>
+        </form>
+      ` : "";
+
+      const xGrid = `<div class="accounts-grid">${Object.entries(domains).map(([key, cfg]) => {
+        const listLink = cfg.list_url ? `<a href="${escapeHtml(cfg.list_url)}" target="_blank" class="btn btn-sm">فتح القائمة ↗</a>` : `<span class="badge">متابعة فردية</span>`;
+        const accs = (cfg.accounts || []).map(a => `
+          <div class="account-item">
+            <div>
+              <a class="handle" href="https://x.com/${escapeHtml((a.handle || "").replace(/^@/, ""))}" target="_blank">${escapeHtml(a.handle)}</a>
+              <div style="font-size:0.8rem;color:var(--muted);">${escapeHtml(a.note || "")}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="badge">${escapeHtml(a.priority || "medium")}</span>
+              ${IS_LIVE ? `<button class="btn btn-sm btn-danger" onclick="removeAccount('${key}', '${escapeHtml(a.handle)}')">✕</button>` : ""}
+            </div>
+          </div>
+        `).join("") || `<p style="color:var(--muted);font-size:0.85rem;">لا توجد حسابات بعد.</p>`;
+        return `<div class="card"><div class="card-header"><h3 class="card-title">${escapeHtml(cfg.label_ar || key)}</h3>${listLink}</div>${accs}</div>`;
+      }).join("")}</div>`;
+
+      const muteSection = `
+        <div class="card" style="margin-top:20px;">
+          <div class="card-header">
+            <h3 class="card-title">🔇 قائمة الحسابات المكتومة (Noise Filter — يتم تجاهلها في الرصد)</h3>
+            <span class="badge">${muted.length} حساب</span>
+          </div>
+          ${IS_LIVE ? `
+            <form class="inline-form" style="margin:10px 0;padding:12px;" onsubmit="addMuted(event)">
+              <div><label>اسم الحساب (@handle)</label><input id="mute-handle" placeholder="@noisy_account" required /></div>
+              <div><label>السبب</label><input id="mute-reason" placeholder="منشورات آلية متكررة..." /></div>
+              <div><button type="submit" class="btn btn-danger" style="width:100%;">🔇 كتم الحساب</button></div>
+            </form>
+          ` : ""}
+          ${muted.map(m => `
+            <div class="account-item">
+              <div>
+                <span class="handle">${escapeHtml(m.handle)}</span>
+                <div style="font-size:0.8rem;color:var(--muted);">${escapeHtml(m.reason || "")}</div>
+              </div>
+              ${IS_LIVE ? `<button class="btn btn-sm" onclick="removeMuted('${escapeHtml(m.handle)}')">إلغاء الكتم</button>` : ""}
+            </div>
+          `).join("") || `<p style="color:var(--muted);">لا توجد حسابات مكتومة.</p>`}
+        </div>
+      `;
+
+      const liDomains = (DATA.linkedin_config && DATA.linkedin_config.domains) || {};
+      const liEntries = Object.entries(liDomains).filter(([, c]) => (c.accounts || []).length > 0);
+      const liSection = liEntries.length ? `
+        <h3 style="margin:24px 0 12px;">in حسابات وصفحات LinkedIn المتابَعة</h3>
+        <div class="accounts-grid">${liEntries.map(([key, cfg]) => {
+          const accs = (cfg.accounts || []).map(a => `
+            <div class="account-item">
+              <div>
+                <a class="handle" href="${escapeHtml(a.url || "https://www.linkedin.com")}" target="_blank">${escapeHtml(a.handle)}</a>
+                <div style="font-size:0.8rem;color:var(--muted);">${escapeHtml(a.note || "")}</div>
+              </div>
+              <span class="badge">${escapeHtml(a.priority || "medium")}</span>
+            </div>
+          `).join("");
+          return `<div class="card"><div class="card-header"><h3 class="card-title">${escapeHtml(cfg.label_ar || key)}</h3><span class="badge" style="background:rgba(10,102,194,0.22);color:#7dd3fc;">in LinkedIn</span></div>${accs}</div>`;
+        }).join("")}</div>
+      ` : "";
+
+      return addForm + xGrid + muteSection + liSection;
+    }
+
+    function render() {
+      document.getElementById("page-title").textContent = TAB_TITLES[activeTab] || "";
+      const toolbar = document.getElementById("toolbar");
+      const statusFilter = document.getElementById("status-filter");
+      const skillStateFilter = document.getElementById("skill-state-filter");
+      const platFilter = document.getElementById("platform-filter");
+      const domFilter = document.getElementById("domain-filter");
+
+      const showToolbar = !["today", "accounts", "weekly", "carousel", "growth", "settings"].includes(activeTab);
+      toolbar.style.display = showToolbar ? "flex" : "none";
+      statusFilter.style.display = (activeTab === "proposals") ? "inline-block" : "none";
+      skillStateFilter.style.display = activeTab === "skills" ? "inline-block" : "none";
+      platFilter.style.display = activeTab === "skills" ? "none" : "inline-block";
+      domFilter.style.display = activeTab === "skills" ? "none" : "inline-block";
+
+      const content = document.getElementById("content");
+      if (activeTab === "today") content.innerHTML = renderToday();
+      else if (activeTab === "feed") content.innerHTML = renderSmartFeed();
+      else if (activeTab === "playbooks") content.innerHTML = renderPlaybooks();
+      else if (activeTab === "carousel") content.innerHTML = renderCarouselStudio();
+      else if (activeTab === "growth") content.innerHTML = renderGrowth();
+      else if (activeTab === "settings") content.innerHTML = renderSettings();
+      else if (activeTab === "weekly") content.innerHTML = renderGenericList(DATA.weekly || [], "لا يوجد رادار أسبوعي بعد.");
+      else if (activeTab === "inbox") content.innerHTML = renderInbox();
+      else if (activeTab === "drafts") content.innerHTML = renderDrafts();
+      else if (activeTab === "digests") content.innerHTML = renderGenericList(DATA.digests, "لا توجد ملخصات يومية بعد.");
+      else if (activeTab === "knowledge") content.innerHTML = renderGenericList(DATA.knowledge, "قاعدة المعرفة فارغة حالياً.");
+      else if (activeTab === "skills") content.innerHTML = renderSkills();
+      else if (activeTab === "proposals") content.innerHTML = renderProposals();
+      else if (activeTab === "accounts") content.innerHTML = renderAccounts();
+    }
+
+    function findDraftByPath(path) {
+      return (DATA.drafts || []).find(d => d.path === path);
+    }
+
+    window.copyByPath = function(path) {
+      const d = findDraftByPath(path);
+      if (d) copyText(getActiveDraftText(d), "تم نسخ المسودة!");
+    };
+    window.copyAndOpenByPath = function(path) {
+      const d = findDraftByPath(path);
+      if (!d) return;
+      copyText(getActiveDraftText(d), "تم نسخ النص وفتح المصدر!");
+      if (d.source) window.open(d.source, "_blank", "noopener");
+    };
+    window.setDraftStatusTab = function(st) { draftStatusTab = st; editingDraftPath = null; render(); };
+    window.setDraftVariant = function(path, variant) { selectedVariants[path] = variant; render(); };
+    window.toggleNewDraftForm = function() { showNewDraftForm = !showNewDraftForm; render(); };
+    window.updateNewDraftCounter = function() {
+      const el = document.getElementById("nd-counter");
+      const body = document.getElementById("nd-body");
+      const plat = document.getElementById("nd-platform");
+      const typ = document.getElementById("nd-type");
+      if (!el || !body) return;
+      const len = body.value.trim().length;
+      if (plat.value === "x" && typ.value !== "thread") {
+        el.textContent = `${len} / 280 حرف${len > 280 ? " ⚠️" : ""}`;
+        el.className = "badge" + (len > 280 ? " overlimit" : "");
+      } else {
+        el.textContent = `${len} حرف`;
+        el.className = "badge";
+      }
+    };
+    window.updateEditCounter = function(idx, plat, typ) {
+      const el = document.getElementById(`edit-counter-${idx}`);
+      const ta = document.getElementById(`draft-editor-${idx}`);
+      if (!el || !ta) return;
+      el.innerHTML = charCountBadge({ platform: plat, type: typ }, ta.value);
+    };
+    window.createNewDraft = async function(ev) {
+      ev.preventDefault();
+      try {
+        await apiPost("/api/drafts/create", {
+          platform: document.getElementById("nd-platform").value,
+          type: document.getElementById("nd-type").value,
+          domain: document.getElementById("nd-domain").value,
+          title: document.getElementById("nd-title").value.trim(),
+          context: document.getElementById("nd-context").value.trim(),
+          source: document.getElementById("nd-source").value.trim(),
+          body: document.getElementById("nd-body").value.trim()
+        });
+        showNewDraftForm = false;
+        draftStatusTab = "pending";
+        showToast("تم إنشاء وحفظ المسودة بنجاح!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.startDraftEdit = function(path) { editingDraftPath = path; render(); };
+    window.cancelDraftEdit = function() { editingDraftPath = null; render(); };
+    window.saveDraftEdit = async function(path, idx) {
+      const body = document.getElementById(`draft-editor-${idx}`).value;
+      editingDraftPath = null;
+      try { await apiPost("/api/drafts/update", { path, body }); showToast("تم حفظ التعديل!"); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.updateDraftStatus = async function(path, status) {
+      try { await apiPost("/api/drafts/update", { path, status }); showToast("تم تحديث حالة المسودة: " + status); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.updateInboxStatus = async function(path, status) {
+      try { await apiPost("/api/inbox/update", { path, status }); showToast("تم تحديث حالة التنبيه: " + status); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.handleProposal = async function(path, action) {
+      try { const r = await apiPost("/api/proposals/action", { path, action }); showToast(r.message || "تم التحديث!"); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.addAccount = async function(ev) {
+      ev.preventDefault();
+      try {
+        await apiPost("/api/accounts/add", {
+          domain: document.getElementById("acc-domain").value,
+          handle: document.getElementById("acc-handle").value.trim(),
+          name: document.getElementById("acc-name").value.trim(),
+          priority: document.getElementById("acc-priority").value,
+          note: document.getElementById("acc-note").value.trim()
+        });
+        showToast("تمت إضافة الحساب!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.removeAccount = async function(domain, handle) {
+      try { await apiPost("/api/accounts/remove", { domain, handle }); showToast("تم حذف الحساب!"); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.addMuted = async function(ev) {
+      ev.preventDefault();
+      try {
+        await apiPost("/api/muted/add", {
+          handle: document.getElementById("mute-handle").value.trim(),
+          reason: document.getElementById("mute-reason").value.trim()
+        });
+        showToast("تم كتم الحساب بنجاح!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.removeMuted = async function(handle) {
+      try { await apiPost("/api/muted/remove", { handle }); showToast("تم إلغاء الكتم!"); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+
+    window.startSkillEdit = function(key) { editingSkillKey = key; render(); };
+    window.cancelSkillEdit = function() { editingSkillKey = null; render(); };
+    window.saveSkillEdit = async function(scope, state, name, idx) {
+      const content = document.getElementById(`skill-editor-${idx}`).value;
+      editingSkillKey = null;
+      try {
+        const r = await apiPost("/api/skills/save", { scope, state, name, content });
+        showToast(r.message || "تم حفظ SKILL.md بنجاح!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.skillAction = async function(scope, state, name, action) {
+      try {
+        const r = await apiPost("/api/skills/action", { scope, state, name, action });
+        showToast(r.message || "تم التحديث!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.toggleItemState = async function(id, field, val) {
+      try { await apiPost("/api/items/state", { id, [field]: val }); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.promoteItem = async function(id, dest) {
+      const it = (DATA.atomic_items || []).find(x => x.id === id);
+      if (!it) return;
+      try {
+        const r = await apiPost("/api/items/promote", { dest, title: it.title, summary: it.summary_md, deep: it.deep_md, url: it.url, platform: it.platform, domain: it.domain });
+        showToast(r.message || "تم!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.resolveCitationByQuery = async function(query) {
+      showToast("جاري جلب مرجع APA 7th و BibTeX...");
+      try {
+        const r = await apiPost("/api/academic/cite", { query });
+        citationModalData = r.citation;
+        render();
+        showToast("تم تجهيز المرجع!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.quickResolveCitation = async function(ev) {
+      ev.preventDefault();
+      await window.resolveCitationByQuery(document.getElementById("quick-cite-input").value.trim());
+    };
+    window.downloadPaperPdf = async function(pdf_url, title) {
+      showToast("جاري تحميل ملف الـ PDF...");
+      try {
+        const r = await apiPost("/api/academic/download_pdf", { pdf_url, title });
+        showToast(r.message || "تم التحميل!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.quickSummarizeUrl = async function(ev) {
+      ev.preventDefault();
+      showToast("جاري قراءة وتلخيص الرابط بالذكاء الاصطناعي...");
+      try {
+        const r = await apiPost("/api/ai/summarize_url", { url: document.getElementById("quick-url-input").value.trim() });
+        quickUrlSummary = r;
+        render();
+        showToast("تم التلخيص!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.aiRewriteDraft = async function(path, style) {
+      const d = findDraftByPath(path);
+      if (!d) return;
+      showToast("جاري إعادة الصياغة بالـ AI...");
+      try {
+        const r = await apiPost("/api/ai/rewrite", { text: getActiveDraftText(d), style });
+        await apiPost("/api/drafts/update", { path, body: r.rewritten });
+        showToast("تمت إعادة الصياغة وحفظها للمراجعة!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.syncExternalNow = async function() {
+      showToast("جاري سحب أحدث الأبحاث ومشاريع GitHub...");
+      try {
+        const r = await apiPost("/api/sync/external", {});
+        showToast(r.message || "تم السحب بنجاح!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.saveProfileForm = async function(ev, prefix) {
+      ev.preventDefault();
+      try {
+        const ghEl = document.getElementById(`${prefix}-gh`);
+        const r = await apiPost("/api/profile/save", {
+          owner_name: document.getElementById(`${prefix}-name`).value.trim(),
+          owner_handle: document.getElementById(`${prefix}-handle`).value.trim(),
+          brand_tagline: document.getElementById(`${prefix}-tagline`).value.trim(),
+          linkedin_url: document.getElementById(`${prefix}-li`).value.trim(),
+          github_keyword: ghEl ? ghEl.value.trim() : ""
+        });
+        showToast(r.message || "تم حفظ الهوية!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.saveSettingsForm = async function(ev) {
+      ev.preventDefault();
+      try {
+        const r = await apiPost("/api/settings/save", {
+          ai_provider: document.getElementById("set-provider").value,
+          gemini_api_key: document.getElementById("set-gemini-key").value.trim(),
+          gemini_model: document.getElementById("set-gemini-model").value.trim(),
+          local_base_url: document.getElementById("set-local-url").value.trim(),
+          local_model: document.getElementById("set-local-model").value.trim(),
+          telegram_bot_token: document.getElementById("set-tg-token").value.trim(),
+          telegram_chat_id: document.getElementById("set-tg-chat").value.trim(),
+          email_to: document.getElementById("set-email-to").value.trim()
+        });
+        showToast(r.message || "تم الحفظ!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.testNotify = async function(channel) {
+      showToast("جاري إرسال رسالة اختبار...");
+      try {
+        const r = await apiPost("/api/notify/test", { channel });
+        showToast(r.message || "تم الإرسال!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.logGrowthPost = async function(ev) {
+      ev.preventDefault();
+      try {
+        await apiPost("/api/growth/log", {
+          entry_type: "post",
+          platform: document.getElementById("gp-platform").value,
+          title: document.getElementById("gp-title").value.trim(),
+          views: document.getElementById("gp-views").value,
+          likes: document.getElementById("gp-likes").value,
+          comments: document.getElementById("gp-comments").value
+        });
+        showToast("تم تسجيل المنشور في سجل النمو!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.sendToCarouselByPath = function(path) {
+      const d = findDraftByPath(path);
+      if (!d) return;
+      const chunks = getActiveDraftText(d).split(/\n\n+/).filter(Boolean);
+      carouselRawText = [d.title, ...chunks].join("\n---\n");
+      switchTab("carousel");
+    };
+    window.sendItemToCarousel = function(id) {
+      const it = (DATA.atomic_items || []).find(x => x.id === id);
+      if (!it) return;
+      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
+      carouselRawText = `${it.title}\nملخص عملي — ${ownerHandle}\n---\nالفكرة ببساطة\n${it.summary_md}\n---\nالتفاصيل العملية\n${(it.deep_md || "").slice(0, 420)}`;
+      switchTab("carousel");
+    };
+    window.loadIntoCarousel = function(val) {
+      if (!val) return;
+      const [kind, idx] = val.split(":");
+      const item = kind === "d" ? (DATA.drafts || [])[+idx] : (DATA.playbooks || [])[+idx];
+      if (!item) return;
+      const txt = kind === "d" ? getActiveDraftText(item) : item.body;
+      carouselRawText = [item.title, ...txt.split(/\n\n+/).slice(0, 5)].join("\n---\n");
+      render();
+    };
+    window.renderCarouselPreview = function() {
+      const grid = document.getElementById("carousel-preview-grid");
+      if (grid) render();
+    };
+    window.exportCarouselPdf = function() {
+      const themes = {
+        indigo: { bg: "#131736", text: "#f8fafc", accent: "#818cf8", border: "#312e81" },
+        emerald: { bg: "#063b2f", text: "#ecfdf5", accent: "#34d399", border: "#065f46" },
+        light: { bg: "#ffffff", text: "#0f172a", accent: "#4f46e5", border: "#cbd5e1" }
+      };
+      const t = themes[carouselTheme] || themes.indigo;
+      const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
+      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
+      const ownerName = DATA.accounts_config.owner_name || ownerHandle;
+      const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      const win = window.open("", "_blank");
+      win.document.write(`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>LinkedIn Carousel — ${escapeHtml(ownerHandle)}</title><style>@page{size:1080px 1080px;margin:0}body{margin:0;font-family:"Segoe UI","Cairo",Tahoma,sans-serif;background:#000}.slide{width:1080px;height:1080px;page-break-after:always;background:${t.bg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between}.hdr{display:flex;justify-content:space-between;font-size:28px;opacity:.85}.ttl{font-size:54px;color:${t.accent};margin:0 0 32px;line-height:1.35}.bdy{font-size:36px;line-height:1.7;white-space:pre-line}.ftr{font-size:26px;opacity:.8;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between}</style></head><body>${slides.map((sl,i)=>{const ls=sl.split("\n");return`<div class="slide"><div class="hdr"><span>${escapeHtml(ownerHandle)}</span><strong style="color:${t.accent}">${i+1} / ${slides.length}</strong></div><div><h1 class="ttl">${escapeHtml(ls[0]||"")}</h1><div class="bdy">${escapeHtml(ls.slice(1).join("\n"))}</div></div><div class="ftr"><span>${escapeHtml(ownerName)} • ${escapeHtml(brandTag)}</span><span>LinkedIn Carousel</span></div></div>`}).join("")}<script>setTimeout(()=>window.print(),300)<\/script></body></html>`);
+      win.document.close();
+    };
+
+    window.purgeSkill = async function(scope, name) {
+      if (!confirm(`هل أنت متأكد من الحذف النهائي للمهارة "${name}"؟ لا يمكن التراجع بعد هذه الخطوة.`)) return;
+      await window.skillAction(scope, "trashed", name, "purge");
+    };
+
+    ["search-input", "platform-filter", "domain-filter", "status-filter", "skill-state-filter"].forEach(id => {
+      document.getElementById(id).addEventListener("input", render);
+      document.getElementById(id).addEventListener("change", render);
+    });
+
+    if (localStorage.getItem("manager_theme") === "light") document.body.classList.add("light");
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      document.body.classList.toggle("light");
+      localStorage.setItem("manager_theme", document.body.classList.contains("light") ? "light" : "dark");
+    });
+
+    const pill = document.getElementById("mode-pill");
+    const refreshBtn = document.getElementById("refresh-btn");
+    if (IS_LIVE) {
+      pill.textContent = "🟢 الوضع التفاعلي متصل (Live)";
+      pill.classList.add("live");
+      refreshBtn.style.display = "inline-flex";
+      refreshBtn.addEventListener("click", refreshData);
+    } else {
+      pill.textContent = "📄 قراءة فقط — افتح Start-Manager.bat";
+    }
+
+    renderSidebar();
+    render();
+  </script>
+</body>
+</html>
+"""
+
+
+def render_dashboard_html(data: dict[str, Any] | None = None) -> str:
+    if data is None:
+        data = collect_data()
+    json_payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return HTML_TEMPLATE.replace("__DASHBOARD_DATA__", json_payload)
+
+
+def main() -> None:
+    DASHBOARD_DIR.mkdir(parents=True, exist_ok=True)
+    for subdir in [
+        ROOT / "digests",
+        ROOT / "weekly",
+        ROOT / "playbooks",
+        ROOT / "papers",
+        ROOT / "inbox",
+        ROOT / "drafts",
+        ROOT / "knowledge" / "ai-agents",
+        ROOT / "knowledge" / "research-nursing",
+        ROOT / "knowledge" / "automation",
+        ROOT / "skill-proposals",
+        ROOT / "state",
+    ]:
+        subdir.mkdir(parents=True, exist_ok=True)
+
+    data = collect_data()
+    DASHBOARD_HTML.write_text(render_dashboard_html(data), encoding="utf-8")
+    print(f"Command Center v5 rebuilt successfully: {DASHBOARD_HTML}")
+    print(f"Stats: {data['stats']}")
+
+
+if __name__ == "__main__":
+    main()
