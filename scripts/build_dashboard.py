@@ -30,6 +30,7 @@ LINKEDIN_CONFIG_PATH = ROOT / "config" / "linkedin.json"
 SEEN_URLS_PATH = ROOT / "state" / "seen_urls.json"
 ITEMS_STATE_PATH = ROOT / "state" / "items_state.json"
 GROWTH_METRICS_PATH = ROOT / "state" / "growth_metrics.json"
+SKILL_USAGE_PATH = ROOT / "state" / "skill_usage.json"
 DASHBOARD_DIR = ROOT / "dashboard"
 DASHBOARD_HTML = DASHBOARD_DIR / "index.html"
 GLOBAL_SKILLS_DIR = Path.home() / ".gemini" / "config" / "skills"
@@ -250,6 +251,15 @@ def collect_data() -> dict[str, Any]:
     papers = load_downloaded_papers()
     public_settings = load_public_settings()
     style_memory = get_style_memory_summary()
+    skill_usage = {"skills": {}, "mcp": {}}
+    if SKILL_USAGE_PATH.exists():
+        try:
+            loaded_u = json.loads(SKILL_USAGE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded_u, dict):
+                skill_usage["skills"] = loaded_u.get("skills", {}) if isinstance(loaded_u.get("skills"), dict) else {}
+                skill_usage["mcp"] = loaded_u.get("mcp", {}) if isinstance(loaded_u.get("mcp"), dict) else {}
+        except Exception:
+            pass
 
     total_accounts = sum(
         len(d.get("accounts", [])) for d in accounts_cfg.get("domains", {}).values()
@@ -263,6 +273,7 @@ def collect_data() -> dict[str, Any]:
         "linkedin_config": linkedin_cfg,
         "public_settings": public_settings,
         "style_memory": style_memory,
+        "skill_usage": skill_usage,
         "growth_metrics": growth_metrics,
         "papers": papers,
         "stats": {
@@ -750,6 +761,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let draftStatusTab = "pending";
     let draftLaneTab = "all";
     let showStyleMemory = false;
+    let skillRunnerKey = "";
+    let skillRunnerInput = "";
+    let skillRunnerOutput = "";
+    let skillRunnerBusy = false;
+    let mcpTestTool = "search_smart_feed";
+    let mcpTestArg = "FHIR";
+    let mcpTestResult = null;
+    let mcpTestBusy = false;
     let feedFilterTab = "unread";
     let showNewDraftForm = false;
     let carouselTheme = "indigo";
@@ -1489,7 +1508,58 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function renderSkills() {
       const q = document.getElementById("search-input").value.trim().toLowerCase();
       const stateFilter = document.getElementById("skill-state-filter").value;
-      const items = (DATA.installed_skills || []).filter(sk => {
+      const allSkills = DATA.installed_skills || [];
+      const activeSkills = allSkills.filter(sk => sk.state === "active");
+      const usageMap = (DATA.skill_usage && DATA.skill_usage.skills) ? DATA.skill_usage.skills : {};
+
+      if (!skillRunnerKey && activeSkills.length) {
+        skillRunnerKey = `${activeSkills[0].scope}:${activeSkills[0].state}:${activeSkills[0].name}`;
+      }
+
+      const runnerPanel = IS_LIVE ? `
+        <div id="skill-runner-box" class="card" style="margin-bottom:20px;border-inline-start:4px solid var(--accent);">
+          <div class="card-header" style="margin-bottom:10px;">
+            <h3 class="card-title">⚡ معمل تشغيل المهارات الحي (Live Skill Runner)</h3>
+            <span class="badge approved">تطبيق فعلي لقواعد SKILL.md عبر AI</span>
+          </div>
+          <p style="margin:0 0 12px;font-size:0.84rem;color:var(--muted);">اختار أي مهارة مثبّتة، الصق نص أو مسودة أو ملخص ورقة بحثية، وشغّلها فوراً عشان تتأكد إنها شغالة وتستفيد منها عملياً.</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+            <div>
+              <label style="font-size:0.78rem;color:var(--muted);display:block;margin-bottom:4px;">1) اختار المهارة النشطة</label>
+              <select id="sr-skill" class="input" style="width:100%;" onchange="skillRunnerKey=this.value;">
+                ${activeSkills.map(sk => {
+                  const k = `${sk.scope}:${sk.state}:${sk.name}`;
+                  return `<option value="${escapeHtml(k)}" ${skillRunnerKey === k ? "selected" : ""}>${escapeHtml(sk.name)} (${sk.scope === "global" ? "عالمية" : "المشروع"})</option>`;
+                }).join("")}
+              </select>
+            </div>
+            <div>
+              <label style="font-size:0.78rem;color:var(--muted);display:block;margin-bottom:4px;">أو اسحب نص من مسوداتك الحالية (اختياري)</label>
+              <select id="sr-draft-pick" class="input" style="width:100%;" onchange="loadDraftIntoSkillRunner(this.value)">
+                <option value="">— اختر مسودة لتجربة المهارة عليها —</option>
+                ${(DATA.drafts || []).slice(0, 15).map(d => `<option value="${escapeHtml(d.path)}">${escapeHtml((d.title || "").slice(0, 65))}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <textarea id="sr-input" placeholder="الصق هنا النص، المسودة، ملخص الورقة، أو المعمارية اللي عايز تطبّق عليها المهارة..." oninput="skillRunnerInput=this.value" style="min-height:110px;">${escapeHtml(skillRunnerInput)}</textarea>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;">
+            <button class="btn btn-primary" onclick="runSkillLive()" ${skillRunnerBusy ? "disabled" : ""}>${skillRunnerBusy ? "⏳ جاري تشغيل المهارة..." : "⚡ تشغيل المهارة الآن"}</button>
+            ${skillRunnerOutput ? `
+              <button class="btn btn-sm" onclick="copyText(skillRunnerOutput, 'تم نسخ نتيجة المهارة!')">📋 نسخ النتيجة</button>
+              <button class="btn btn-sm btn-success" onclick="saveSkillOutput('draft')">✍️ حفظ كمسودة</button>
+              <button class="btn btn-sm" onclick="saveSkillOutput('knowledge')">🧠 حفظ في قاعدة المعرفة</button>
+            ` : ""}
+          </div>
+          ${skillRunnerOutput ? `
+            <div style="margin-top:14px;padding:14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
+              <div style="font-size:0.8rem;color:#6ee7b7;margin-bottom:6px;font-weight:700;">✅ نتيجة تشغيل المهارة:</div>
+              <div class="md-content">${renderMarkdown(skillRunnerOutput)}</div>
+            </div>
+          ` : ""}
+        </div>
+      ` : "";
+
+      const items = allSkills.filter(sk => {
         if (stateFilter !== "all" && sk.state !== stateFilter) return false;
         if (q) {
           const hay = `${sk.name} ${sk.display_name} ${sk.description} ${sk.body}`.toLowerCase();
@@ -1498,11 +1568,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return true;
       });
 
-      if (!items.length) return `<div class="empty">لا توجد مهارات في هذا التصنيف حالياً.</div>`;
+      if (!items.length) return runnerPanel + `<div class="empty">لا توجد مهارات في هذا التصنيف حالياً.</div>`;
 
-      return `<div class="cards">${items.map((sk, idx) => {
+      return runnerPanel + `<div class="cards">${items.map((sk, idx) => {
         const key = `${sk.scope}:${sk.state}:${sk.name}`;
         const isEditing = editingSkillKey === key;
+        const u = usageMap[sk.name] || { uses: 0, last_used: "" };
+        const usageBadge = u.uses > 0
+          ? `<span class="badge approved" title="آخر تشغيل: ${escapeHtml(u.last_used)}">🔥 استُخدمت ${u.uses} مرة</span>`
+          : `<span class="badge">⚪ لم تُجرّب بعد</span>`;
         const scopeBadge = sk.scope === "global"
           ? `<span class="badge ai-agents">🌍 عالمية (كل المشاريع)</span>`
           : `<span class="badge research-nursing">📁 مشروع d:\\manager</span>`;
@@ -1526,6 +1600,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (IS_LIVE) {
           if (sk.state === "active") {
             liveBtns = `
+              <button class="btn btn-sm btn-success" onclick="selectSkillForRunner('${escapeHtml(key)}')">⚡ جرّبها الآن</button>
               <button class="btn btn-sm" onclick="startSkillEdit('${escapeHtml(key)}')">✏️ تعديل SKILL.md</button>
               <button class="btn btn-sm" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'disable')">⏸️ تعطيل مؤقت</button>
               <button class="btn btn-sm btn-danger" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
@@ -1548,7 +1623,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <article class="card">
             <div class="card-header">
               <h2 class="card-title"><code>${escapeHtml(sk.name)}</code></h2>
-              <div class="badges">${scopeBadge}${stateBadge}</div>
+              <div class="badges">${usageBadge}${scopeBadge}${stateBadge}</div>
             </div>
             ${bodyHtml}
             <div class="card-actions">
@@ -1561,8 +1636,50 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function renderProposals() {
+      const mcpUsage = (DATA.skill_usage && DATA.skill_usage.mcp) ? DATA.skill_usage.mcp : {};
+      const mcpTester = IS_LIVE ? `
+        <div class="card" style="margin-bottom:20px;border-inline-start:4px solid #10b981;">
+          <div class="card-header" style="margin-bottom:10px;">
+            <h3 class="card-title">🔌 اختبار حي لسيرفر Command Center MCP (<code>agents/mcp_server.py</code>)</h3>
+            <span class="badge approved">🟢 مسجّل في Antigravity MCP</span>
+          </div>
+          <p style="margin:0 0 12px;font-size:0.84rem;color:var(--muted);">جرّب أدوات سيرفر الـ MCP مباشرة من هنا وشوف الاستجابة الفعلية وسرعتها بالمللي ثانية عشان تتأكد إن الـ MCP شغّال فعلاً.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">
+            ${["search_smart_feed", "search_knowledge", "get_growth_summary", "resolve_apa_citation", "run_intel_pipeline", "create_draft"].map(t => {
+              const cnt = (mcpUsage[t] && mcpUsage[t].uses) ? mcpUsage[t].uses : 0;
+              return `<span class="badge ${cnt > 0 ? "approved" : ""}"><code>${t}</code>${cnt > 0 ? ` (${cnt})` : ""}</span>`;
+            }).join("")}
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;">
+            <div>
+              <label style="font-size:0.78rem;color:var(--muted);display:block;margin-bottom:4px;">أداة الـ MCP</label>
+              <select id="mcp-tool" class="input" style="width:100%;" onchange="mcpTestTool=this.value;">
+                <option value="search_smart_feed" ${mcpTestTool === "search_smart_feed" ? "selected" : ""}>search_smart_feed (بحث في الخلاصة الذكية)</option>
+                <option value="search_knowledge" ${mcpTestTool === "search_knowledge" ? "selected" : ""}>search_knowledge (بحث في قاعدة المعرفة)</option>
+                <option value="get_growth_summary" ${mcpTestTool === "get_growth_summary" ? "selected" : ""}>get_growth_summary (إحصائيات النمو والمنشورات)</option>
+                <option value="resolve_apa_citation" ${mcpTestTool === "resolve_apa_citation" ? "selected" : ""}>resolve_apa_citation (توثيق APA 7th + BibTeX)</option>
+              </select>
+            </div>
+            <div>
+              <label style="font-size:0.78rem;color:var(--muted);display:block;margin-bottom:4px;">كلمة البحث أو الـ DOI / arXiv ID</label>
+              <input id="mcp-arg" class="input" style="width:100%;" value="${escapeHtml(mcpTestArg)}" oninput="mcpTestArg=this.value" placeholder="مثلاً: FHIR أو SNOMED أو 2611.36616" />
+            </div>
+            <button class="btn btn-primary" onclick="runMcpToolTest()" ${mcpTestBusy ? "disabled" : ""}>${mcpTestBusy ? "⏳ جاري الاختبار..." : "🔌 اختبر الأداة الآن"}</button>
+          </div>
+          ${mcpTestResult ? `
+            <div style="margin-top:12px;padding:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:0.8rem;">
+                <strong style="color:#6ee7b7;">✅ استجابة الأداة <code>${escapeHtml(mcpTestResult.tool)}</code></strong>
+                <span class="badge approved">⚡ ${mcpTestResult.latency_ms} ms</span>
+              </div>
+              <pre style="margin:0;direction:ltr;text-align:left;max-height:260px;overflow:auto;font-size:0.78rem;color:var(--text);white-space:pre-wrap;">${escapeHtml(JSON.stringify(mcpTestResult.result, null, 2))}</pre>
+            </div>
+          ` : ""}
+        </div>
+      ` : "";
+
       const items = filterItems(DATA.proposals);
-      if (!items.length) return `<div class="empty">لا توجد مقترحات مهارات حالياً.</div>`;
+      if (!items.length) return mcpTester + `<div class="empty">لا توجد مقترحات مهارات حالياً.</div>`;
 
       const pLabels = {
         "new_skill": "مهارة جديدة",
@@ -1570,7 +1687,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         "mcp_integration": "تكامل MCP + مهارة"
       };
 
-      return `<div class="cards">${items.map(it => {
+      return mcpTester + `<div class="cards">${items.map(it => {
         const pType = pLabels[it.proposal_type] || "مهارة جديدة";
         const secBadge = it.security_checked ? `<span class="badge approved">🛡️ مفحوص أمنياً</span>` : "";
         const liveBtns = IS_LIVE && it.status !== "approved"
@@ -2158,6 +2275,78 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       copyText(text, "تم نسخ النص!");
       if (src) window.open(src, "_blank", "noopener");
+    };
+    window.selectSkillForRunner = function(key) {
+      skillRunnerKey = key;
+      render();
+      const el = document.getElementById("skill-runner-box");
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+    window.loadDraftIntoSkillRunner = function(path) {
+      if (!path) return;
+      const d = findDraftByPath(path);
+      if (!d) return;
+      skillRunnerInput = getActiveDraftText(d);
+      const ta = document.getElementById("sr-input");
+      if (ta) ta.value = skillRunnerInput;
+    };
+    window.runSkillLive = async function() {
+      const sel = document.getElementById("sr-skill");
+      const ta = document.getElementById("sr-input");
+      if (sel) skillRunnerKey = sel.value;
+      if (ta) skillRunnerInput = ta.value;
+      if (!skillRunnerKey || !skillRunnerInput.trim()) {
+        showToast("اختر مهارة وأدخل النص أولاً!");
+        return;
+      }
+      const parts = skillRunnerKey.split(":");
+      const scope = parts[0], state = parts[1], name = parts.slice(2).join(":");
+      skillRunnerBusy = true;
+      render();
+      try {
+        const res = await apiPost("/api/skills/run", { scope, state, name, input: skillRunnerInput.trim() });
+        skillRunnerOutput = res.output || "";
+        showToast(`✅ تم تشغيل المهارة '${name}' بنجاح وتحديث عدّاد الاستخدام!`);
+      } catch (e) {
+        showToast("خطأ: " + e.message);
+      } finally {
+        skillRunnerBusy = false;
+        render();
+      }
+    };
+    window.saveSkillOutput = async function(dest) {
+      if (!skillRunnerOutput) return;
+      const parts = (skillRunnerKey || "global:active:skill").split(":");
+      const name = parts.slice(2).join(":") || "skill";
+      try {
+        await apiPost("/api/skills/save_output", {
+          dest,
+          skill: name,
+          title: `ناتج مهارة ${name}`,
+          body: skillRunnerOutput
+        });
+        showToast(dest === "draft" ? "✍️ تم حفظ النتيجة في المسودات!" : "🧠 تم حفظ النتيجة في قاعدة المعرفة!");
+      } catch (e) {
+        showToast("خطأ: " + e.message);
+      }
+    };
+    window.runMcpToolTest = async function() {
+      const sel = document.getElementById("mcp-tool");
+      const inp = document.getElementById("mcp-arg");
+      if (sel) mcpTestTool = sel.value;
+      if (inp) mcpTestArg = inp.value;
+      mcpTestBusy = true;
+      render();
+      try {
+        const res = await apiPost("/api/mcp/test", { tool: mcpTestTool, arg: mcpTestArg.trim() });
+        mcpTestResult = { tool: res.tool, latency_ms: res.latency_ms, result: res.result };
+        showToast(`🔌 استجاب سيرفر MCP في ${res.latency_ms} ms!`);
+      } catch (e) {
+        showToast("خطأ: " + e.message);
+      } finally {
+        mcpTestBusy = false;
+        render();
+      }
     };
     window.toggleStyleMemoryPreview = function() { showStyleMemory = !showStyleMemory; render(); };
     window.clearStyleMemory = async function() {

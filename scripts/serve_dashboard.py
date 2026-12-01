@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -69,6 +70,26 @@ HOST = "127.0.0.1"
 PORT = 8765
 ALLOWED_ORIGINS = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
 SOURCES_PATH = ROOT / "config" / "sources.json"
+SKILL_USAGE_PATH = ROOT / "state" / "skill_usage.json"
+
+
+def record_skill_or_mcp_usage(bucket: str, name: str) -> dict[str, Any]:
+    data = {"skills": {}, "mcp": {}}
+    if SKILL_USAGE_PATH.exists():
+        try:
+            loaded = json.loads(SKILL_USAGE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data["skills"] = loaded.get("skills", {}) if isinstance(loaded.get("skills"), dict) else {}
+                data["mcp"] = loaded.get("mcp", {}) if isinstance(loaded.get("mcp"), dict) else {}
+        except Exception:
+            pass
+    entry = data.setdefault(bucket, {}).get(name, {"uses": 0, "last_used": ""})
+    entry["uses"] = int(entry.get("uses", 0)) + 1
+    entry["last_used"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    data[bucket][name] = entry
+    SKILL_USAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SKILL_USAGE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
 
 
 def assert_safe_public_url(url: str) -> None:
@@ -684,6 +705,89 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raise ValueError(f"Unsupported skill action: {action}")
                 data = sync_static_dashboard()
                 self.send_json({"ok": True, "message": msg, "data": data})
+                return
+
+            # --- Live Skill Runner & Live MCP Tool Tester ---
+            if self.path == "/api/skills/run":
+                scope = str(payload.get("scope", "global"))
+                state = str(payload.get("state", "active"))
+                name = str(payload.get("name", "")).strip()
+                user_input = str(payload.get("input", "")).strip()
+                if not name or not user_input:
+                    raise ValueError("يرجى اختيار المهارة وإدخال النص المطلوب تطبيق المهارة عليه.")
+                target_dir = resolve_skill_dir(scope, state, name)
+                skill_md = target_dir / "SKILL.md"
+                if not skill_md.exists():
+                    raise ValueError(f"لم يتم العثور على SKILL.md للمهارة '{name}'")
+                sys_prompt = skill_md.read_text(encoding="utf-8")[:12000]
+                output = call_llm(
+                    f"طبّق قواعد المهارة بدقة على المدخل التالي وقدّم نتيجة عملية مباشرة ومنظمة بدون مقدمات فارغة:\n\n{user_input}",
+                    system_instruction=sys_prompt,
+                )
+                record_skill_or_mcp_usage("skills", name)
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "skill": name, "output": output, "data": data})
+                return
+
+            if self.path == "/api/skills/save_output":
+                dest = str(payload.get("dest", "knowledge")).strip()
+                title = str(payload.get("title", "نتيجة تشغيل مهارة")).strip()
+                body = str(payload.get("body", "")).strip()
+                skill_name = str(payload.get("skill", "")).strip()
+                if not body:
+                    raise ValueError("لا يوجد نص للحفظ.")
+                today = datetime.now().strftime("%Y-%m-%d")
+                stamp = datetime.now().strftime("%H%M%S")
+                slug = re.sub(r"[^a-z0-9]+", "-", skill_name.lower()).strip("-")[:24] or "skill-out"
+                if dest == "draft":
+                    out_file = ROOT / "drafts" / f"{today}-skill-{slug}-{stamp}.md"
+                    meta = {
+                        "title": title,
+                        "date": today,
+                        "platform": "linkedin",
+                        "domain": "research-nursing",
+                        "type": "post",
+                        "status": "pending",
+                        "context": f"ناتج تشغيل المهارة: {skill_name}",
+                    }
+                else:
+                    out_file = ROOT / "knowledge" / f"{today}-skill-{slug}-{stamp}.md"
+                    meta = {
+                        "title": title,
+                        "date": today,
+                        "domains": ["ai-agents", "research-nursing"],
+                        "tags": [skill_name or "skill-output"],
+                    }
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                out_file.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "path": str(out_file.relative_to(ROOT)).replace("\\", "/"), "data": data})
+                return
+
+            if self.path == "/api/mcp/test":
+                tool = str(payload.get("tool", "")).strip()
+                arg = str(payload.get("arg", "")).strip()
+                t0 = time.perf_counter()
+                agents_dir = str(ROOT / "agents")
+                if agents_dir not in sys.path:
+                    sys.path.insert(0, agents_dir)
+                import mcp_server as cc_mcp  # type: ignore
+                if tool == "search_smart_feed":
+                    res = cc_mcp.search_smart_feed(query=arg, limit=5)
+                elif tool == "search_knowledge":
+                    res = cc_mcp.search_knowledge(query=arg)
+                elif tool == "get_growth_summary":
+                    res = cc_mcp.get_growth_summary()
+                elif tool == "resolve_apa_citation":
+                    if not arg:
+                        raise ValueError("أدخل DOI أو PMID أو arXiv ID لاختبار أداة التوثيق.")
+                    res = cc_mcp.resolve_apa_citation(identifier=arg)
+                else:
+                    raise ValueError(f"أداة غير مدعومة للاختبار السريع: {tool}")
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                record_skill_or_mcp_usage("mcp", tool)
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "tool": tool, "latency_ms": latency_ms, "result": res, "data": data})
                 return
 
             self.send_json({"error": "Not found"}, status=404)
