@@ -22,9 +22,29 @@ A **zero-dependency, local-first Python Command Center** for monitoring multi-so
 
 ## 🚀 Quick Start (3 Steps)
 
-### 1. Clone & Launch
-- **Windows:** Double-click `Start-Manager.bat` (or run `python scripts/serve_dashboard.py`)
-- **macOS / Linux:** Run `chmod +x start.sh && ./start.sh`
+### 1. Clone, Setup & Launch
+- **Optional (Recommended for v6 LangGraph Multi-Agent & FastMCP Server):**
+  ```bash
+  python -m venv .venv
+  # Windows:
+  .venv\Scripts\pip install -r requirements.txt
+  # macOS / Linux:
+  .venv/bin/pip install -r requirements.txt
+  ```
+- **Launch Dashboard:**
+  - **Windows:** Double-click `Start-Manager.bat` (auto-detects `.venv`)
+  - **macOS / Linux:** Run `chmod +x start.sh && ./start.sh`
+- **Connect as an MCP Server (Antigravity / Claude Desktop):**
+  ```json
+  {
+    "mcpServers": {
+      "command-center": {
+        "command": "path/to/.venv/Scripts/python.exe",
+        "args": ["path/to/agents/mcp_server.py"]
+      }
+    }
+  }
+  ```
 
 On first launch, the app automatically copies `config/*.example.*` into `config/` and opens **`http://127.0.0.1:8765`** in your browser!
 

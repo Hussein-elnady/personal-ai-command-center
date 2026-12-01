@@ -688,6 +688,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <div id="sync-progress-bar" class="card" style="display:none;margin-bottom:16px;border-color:var(--accent);padding:12px 16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong id="sync-agent-label">🚀 جاري تشغيل LangGraph Multi-Agent...</strong>
+          <span id="sync-step-badge" class="badge ai-agents">1 / 5</span>
+        </div>
+        <div id="sync-message" style="font-size:0.84rem;color:var(--muted);margin-bottom:8px;">جاري البدء...</div>
+        <div style="height:7px;background:var(--surface-2);border-radius:999px;overflow:hidden;">
+          <div id="sync-fill" style="height:100%;width:15%;background:var(--accent);transition:width 0.35s ease;"></div>
+        </div>
+      </div>
+
       <section class="toolbar" id="toolbar" style="display:none;">
         <input type="text" id="search-input" class="input" placeholder="ابحث في العناوين والمحتوى والأبحاث والأدوات..." />
         <select id="platform-filter">
@@ -2119,12 +2130,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         showToast("تمت إعادة الصياغة وحفظها للمراجعة!");
       } catch (e) { showToast("خطأ: " + e.message); }
     };
+    let syncPoller = null;
     window.syncExternalNow = async function() {
-      showToast("جاري سحب أحدث الأبحاث ومشاريع GitHub...");
+      const bar = document.getElementById("sync-progress-bar");
+      if (bar) bar.style.display = "block";
+      showToast("🚀 بدأ تشغيل الـ 5 وكلاء المتوازين (LangGraph)...");
       try {
-        const r = await apiPost("/api/sync/external", {});
-        showToast(r.message || "تم السحب بنجاح!");
-      } catch (e) { showToast("خطأ: " + e.message); }
+        await apiPost("/api/sync/external", {});
+        if (syncPoller) clearInterval(syncPoller);
+        syncPoller = setInterval(async () => {
+          try {
+            const st = await (await fetch("/api/sync/status")).json();
+            document.getElementById("sync-agent-label").textContent = st.agent || "LangGraph";
+            document.getElementById("sync-step-badge").textContent = `${st.step || 1} / ${st.total_steps || 5}`;
+            document.getElementById("sync-message").textContent = st.message || "";
+            const pct = Math.min(100, Math.max(10, Math.round(((st.step || 1) / (st.total_steps || 5)) * 100)));
+            document.getElementById("sync-fill").style.width = pct + "%";
+            if (st.state === "done" || st.state === "error") {
+              clearInterval(syncPoller);
+              syncPoller = null;
+              await refreshData();
+              showToast(st.message || "تم التحديث!");
+              setTimeout(() => { if (bar) bar.style.display = "none"; }, 5000);
+            }
+          } catch (_) {}
+        }, 1200);
+      } catch (e) {
+        if (bar) bar.style.display = "none";
+        showToast("خطأ: " + e.message);
+      }
     };
     window.saveProfileForm = async function(ev, prefix) {
       ev.preventDefault();

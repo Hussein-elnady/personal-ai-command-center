@@ -1,5 +1,7 @@
 # --- Personal Data, Secrets & Generated Outputs (NEVER commit to public GitHub) ---
 .env
+.venv/
+venv/
 *.log
 __pycache__/
 *.pyc

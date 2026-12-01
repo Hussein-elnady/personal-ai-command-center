@@ -20,6 +20,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -179,6 +180,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(html_bytes)
         elif self.path == "/api/data":
             self.send_json(collect_data())
+        elif self.path == "/api/sync/status":
+            st_path = ROOT / "state" / "sync_status.json"
+            if st_path.exists():
+                self.send_json(json.loads(st_path.read_text(encoding="utf-8")))
+            else:
+                self.send_json({"state": "idle", "step": 0, "total_steps": 5, "message": ""})
         else:
             self.send_json({"error": "Not found"}, status=404)
 
@@ -302,18 +309,51 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "message": f"تم تحميل الـ PDF بنجاح: {res['filename']} ({res['size_kb']} KB)", "file": res, "data": data})
                 return
 
-            # --- Live External Sync (PubMed/arXiv/GitHub/HN) ---
+            # --- Live Multi-Agent LangGraph Sync (Async with Live Progress Polling) ---
             if self.path == "/api/sync/external":
-                proc = subprocess.run(
-                    [sys.executable, str(SCRIPT_DIR / "fetch_external_intel.py")],
-                    capture_output=True,
-                    text=True,
-                    timeout=90,
+                st_path = ROOT / "state" / "sync_status.json"
+                st_path.parent.mkdir(parents=True, exist_ok=True)
+                st_path.write_text(
+                    json.dumps(
+                        {
+                            "state": "running",
+                            "agent": "🚀 LangGraph Orchestrator",
+                            "step": 1,
+                            "total_steps": 5,
+                            "message": "جاري تشغيل الـ 5 وكلاء المتوازين (LangGraph)...",
+                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
                 )
-                if proc.returncode != 0:
-                    raise ValueError(proc.stderr.strip() or "فشل سحب المصادر الخارجية")
-                data = sync_static_dashboard()
-                self.send_json({"ok": True, "message": proc.stdout.strip() or "تم السحب بنجاح!", "data": data})
+
+                def _run_bg() -> None:
+                    venv_py = ROOT / ".venv" / "Scripts" / "python.exe"
+                    if not venv_py.exists():
+                        venv_py = ROOT / ".venv" / "bin" / "python"
+                    py_exe = str(venv_py) if venv_py.exists() else sys.executable
+                    graph_script = ROOT / "agents" / "intel_graph.py"
+                    cmd = [py_exe, str(graph_script)] if graph_script.exists() else [py_exe, str(SCRIPT_DIR / "fetch_external_intel.py")]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    if proc.returncode != 0:
+                        st_path.write_text(
+                            json.dumps(
+                                {
+                                    "state": "error",
+                                    "agent": "❌ Error",
+                                    "step": 0,
+                                    "total_steps": 5,
+                                    "message": f"خطأ أثناء التشغيل: {(proc.stderr or proc.stdout).strip()[:280]}",
+                                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                },
+                                ensure_ascii=False,
+                            ),
+                            encoding="utf-8",
+                        )
+
+                threading.Thread(target=_run_bg, daemon=True).start()
+                self.send_json({"ok": True, "started": True, "message": "بدأ تشغيل الوكلاء المتوازين (LangGraph)!"})
                 return
 
             # --- Live AI Rewrite & URL Summarizer ---
