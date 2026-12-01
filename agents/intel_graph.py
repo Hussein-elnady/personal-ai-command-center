@@ -376,25 +376,37 @@ def drafts_and_publish_node(state: IntelState) -> dict[str, Any]:
                 seen.add(it["url"])
         save_seen_urls(seen)
 
-        # Generate 1 crisp Arabic LinkedIn/X draft from the top newly discovered item
+        # Generate 1 crisp Egyptian Arabic LinkedIn/X draft from the top newly discovered item
         top = all_new[0]
         today = datetime.now().strftime("%Y-%m-%d")
         stamp = datetime.now().strftime("%H%M%S")
+        target_platform = "linkedin" if top.get("channel") in ("pubmed", "arxiv") else "x"
+        target_type = "post" if target_platform == "linkedin" else "original"
         try:
             draft_body = call_llm(
-                "اكتب مسودة منشور قصيرة وذكية بنبرة بشرية عملية بالعربي (مع المصطلحات الإنجليزية المهمة) من نسختين:\n"
-                "<!-- VARIANT_SHORT -->\n(أقل من 240 حرفاً لـ X)\n<!-- END_VARIANT_SHORT -->\n\n"
-                "<!-- VARIANT_DEEP -->\n(4-5 أسطر عملية لـ LinkedIn مع سؤال للنقاش)\n<!-- END_VARIANT_DEEP -->\n\n"
-                f"العنوان: {top['title']}\nالمصدر: {top['url']}\nالملخص: {top['snippet'][:700]}"
+                "اكتب مسودة منشور بالعامية المصرية المهنية الذكية (زي استشاري ومهندس مصري بيتكلم مع زمايله بشكل طبيعي ومباشر) مع الحفاظ على كل المصطلحات التقنية والطبية بالإنجليزية زي ما هي (مثل RAG, AI Agents, MCP, FHIR, EHR, Guardrails).\n"
+                "قواعد صارمة جداً (Zero AI Slop):\n"
+                "- ابدأ بالوسم <!-- VARIANT_SHORT --> فوراً بدون أي مقدمة (ممنوع تماماً تكتب 'بالتأكيد' أو 'إليك المسودة' أو 'نسخة X').\n"
+                "- ممنوع عبارات الذكاء الاصطناعي المعلّبة: 'في عالم يتسارع'، 'ثورة حقيقية'، 'يفتح آفاقاً جديدة'، 'نقلة نوعية'، 'ورقتنا الجديدة'، 'في الختام'.\n"
+                "- اتكلم عن الورقة أو الأداة بصيغة قارئ/خبير بينقل الفائدة العملية ('ورقة جديدة...' أو 'أداة لطيفة شفتها النهارده...') مش كأنك مؤلفها.\n"
+                "- ممنوع الإيموجي الكتير (صفر في النسخة القصيرة، وبالكتير 1 في الطويلة) وممنوع هاشتاجات جوه نص الكلام.\n\n"
+                "الصيغة المطلوبة بالظبط:\n"
+                "<!-- VARIANT_SHORT -->\n(تغريدة قصيرة ومركّزة أقل من 240 حرف بالعامية المصرية المهنية + المصطلحات الإنجليزية)\n<!-- END_VARIANT_SHORT -->\n\n"
+                "<!-- VARIANT_DEEP -->\n(منشور عملي من 4-6 سطور بالعامية المصرية المهنية فيه الزتونة + ليه الموضوع يهمنا عملياً + سؤال بسيط للنقاش)\n<!-- END_VARIANT_DEEP -->\n\n"
+                f"العنوان: {top['title']}\nالمصدر: {top['url']}\nالملخص: {top['snippet'][:750]}"
             )
+            # Strip any accidental AI preamble before <!-- VARIANT_SHORT -->
+            idx_v = draft_body.find("<!-- VARIANT_SHORT -->")
+            if idx_v > 0:
+                draft_body = draft_body[idx_v:].strip()
             slug = re.sub(r"[^a-z0-9]+", "-", top["title"].lower()).strip("-")[:26] or "auto"
             d_file = ROOT / "drafts" / f"{today}-auto-{slug}-{stamp}.md"
             meta = {
-                "title": f"مسودة تلقائية (LangGraph): {top['title'][:58]}",
+                "title": f"مقترح {'LinkedIn' if target_platform == 'linkedin' else 'X'}: {top['title'][:60]}",
                 "date": today,
-                "platform": "linkedin" if top.get("channel") in ("pubmed", "arxiv") else "x",
+                "platform": target_platform,
                 "domain": top.get("domain", "ai-agents"),
-                "type": "post" if top.get("channel") in ("pubmed", "arxiv") else "original",
+                "type": target_type,
                 "status": "pending",
                 "context": top["title"][:150],
                 "source": top["url"],

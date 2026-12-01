@@ -745,6 +745,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let editingDraftPath = null;
     let editingSkillKey = null;
     let draftStatusTab = "pending";
+    let draftLaneTab = "all";
     let feedFilterTab = "unread";
     let showNewDraftForm = false;
     let carouselTheme = "indigo";
@@ -1121,17 +1122,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       `;
 
+      const allPending = (DATA.drafts || []).filter(d => (d.status || "pending") === "pending");
+      const todayLaneBtns = DRAFT_LANES.slice(0, 4).map(l => {
+        const cnt = allPending.filter(d => classifyDraftLane(d) === l.key).length;
+        return `<button class="btn btn-sm" style="border-inline-start:3px solid ${l.accent};" onclick="draftStatusTab='pending';draftLaneTab='${l.key}';switchTab('drafts');">${l.short} (${cnt})</button>`;
+      }).join("");
+
       const draftsPanel = `
         <div class="card">
           <div class="card-header">
             <h3 class="card-title">✍️ طابور النشر السريع (جاهز الآن)</h3>
-            <button class="btn btn-sm" onclick="draftStatusTab='pending';switchTab('drafts');">كل المسودات (${s.pending_drafts})</button>
+            <button class="btn btn-sm" onclick="draftStatusTab='pending';draftLaneTab='all';switchTab('drafts');">كل المسودات (${s.pending_drafts})</button>
           </div>
-          ${pendingDrafts.length ? pendingDrafts.map(it => `
-            <div class="account-item" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+            ${todayLaneBtns}
+          </div>
+          ${pendingDrafts.length ? pendingDrafts.map(it => {
+            const lane = DRAFT_LANES.find(l => l.key === classifyDraftLane(it)) || DRAFT_LANES[0];
+            return `
+            <div class="account-item" style="flex-direction:column;align-items:stretch;border-inline-start:3px solid ${lane.accent};">
               <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap;">
                 <strong style="font-size:0.88rem;">${escapeHtml(it.title)}</strong>
-                <div class="badges">${platformBadge(it.platform)}${charCountBadge(it)}</div>
+                <div class="badges"><span class="badge" style="background:${lane.accent}22;color:${lane.accent};border-color:${lane.accent}55;">${lane.badge}</span>${charCountBadge(it)}</div>
               </div>
               <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
                 <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ وفتح المصدر ↗</button>
@@ -1139,7 +1151,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>` : ""}
               </div>
             </div>
-          `).join("") : `<p style="color:var(--muted);">لا توجد مسودات معلّقة حالياً.</p>`}
+          `; }).join("") : `<p style="color:var(--muted);">لا توجد مسودات معلّقة حالياً.</p>`}
         </div>
       `;
 
@@ -1198,6 +1210,94 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return setupWizard + quickBar + kpis + attentionBanner + `<div class="today-grid">${feedPanel}${draftsPanel}</div>` + `<div class="today-grid">${playbooksMini}${starredAndPlanMini}</div>`;
     }
 
+    function classifyDraftLane(d) {
+      const p = String(d.platform || "x").toLowerCase();
+      const t = String(d.type || "").toLowerCase();
+      if (t === "dm_reply" || t === "email_reply" || t === "general" || p === "general" || p === "gmail") {
+        return "other";
+      }
+      if (p === "linkedin") {
+        return (t === "comment" || t === "reply") ? "li_comments" : "li_posts";
+      }
+      return (t === "reply" || t === "quote") ? "x_replies" : "x_posts";
+    }
+
+    const DRAFT_LANES = [
+      { key: "x_replies",   label: "💬 ردود واقتباسات X",      short: "ردود X",           accent: "#38bdf8", badge: "𝕏 رد / اقتباس",       rewriteStyle: "x_reply" },
+      { key: "x_posts",     label: "✍️ بوستات وثريدات X",      short: "بوستات X",         accent: "#818cf8", badge: "𝕏 منشور / ثريد مقترح", rewriteStyle: "x_post" },
+      { key: "li_comments", label: "💬 تعليقات LinkedIn",      short: "تعليقات LinkedIn", accent: "#0ea5e9", badge: "in تعليق مقترح",      rewriteStyle: "li_comment" },
+      { key: "li_posts",    label: "📝 منشورات LinkedIn",      short: "منشورات LinkedIn", accent: "#10b981", badge: "in منشور مقترح",      rewriteStyle: "linkedin" },
+      { key: "other",       label: "✉️ رسائل خاصة / عام",      short: "رسائل / عام",      accent: "#a855f7", badge: "✉️ رسالة / عام",      rewriteStyle: "li_comment" }
+    ];
+
+    function renderDraftCard(it, cardIdx) {
+      const lane = DRAFT_LANES.find(l => l.key === classifyDraftLane(it)) || DRAFT_LANES[0];
+      const isEditing = editingDraftPath === it.path;
+      const variants = parseDraftVariants(it.body);
+      const curVar = selectedVariants[it.path] || "short";
+      const activeText = variants.hasVariants ? (curVar === "deep" ? variants.deep : variants.short) : variants.short;
+
+      const domainBadges = (it.domains || []).filter(Boolean).map(d =>
+        `<span class="badge ${d}">${DOMAIN_LABELS[d] || d}</span>`
+      ).join("");
+      const laneBadge = `<span class="badge" style="background:${lane.accent}22;color:${lane.accent};border-color:${lane.accent}66;font-weight:700;">${lane.badge}</span>`;
+
+      const contextBox = it.context ? `
+        <div style="background:var(--surface-2);border-inline-start:3px solid ${lane.accent};padding:7px 12px;border-radius:6px;margin-bottom:10px;font-size:0.84rem;color:var(--muted);">
+          <strong style="color:var(--text);">📌 السياق / بترد على إيه:</strong> ${escapeHtml(it.context)}
+        </div>
+      ` : "";
+
+      const variantToggle = (!isEditing && variants.hasVariants) ? `
+        <div style="display:flex;gap:6px;margin-bottom:10px;">
+          <button class="btn btn-sm ${curVar === "short" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'short')">⚡ قصير وسريع</button>
+          <button class="btn btn-sm ${curVar === "deep" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'deep')">🧠 أعمق شوية</button>
+        </div>
+      ` : "";
+
+      const bodyHtml = isEditing
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+             <span style="font-size:0.8rem;color:var(--muted);">تعديل النص مباشرة</span>
+             <span id="edit-counter-${cardIdx}">${charCountBadge(it, it.body)}</span>
+           </div>
+           <textarea id="draft-editor-${cardIdx}" oninput="updateEditCounter(${cardIdx}, '${it.platform || "x"}', '${it.type || ""}')">${escapeHtml(it.body)}</textarea>
+           <div style="margin-top:8px;display:flex;gap:8px;">
+             <button class="btn btn-sm btn-primary" onclick="saveDraftEdit('${escapeHtml(it.path)}', ${cardIdx})">💾 حفظ التعديل</button>
+             <button class="btn btn-sm" onclick="cancelDraftEdit()">إلغاء</button>
+           </div>`
+        : `${variantToggle}<div class="md-content">${renderMarkdown(activeText)}</div>`;
+
+      const liveControls = IS_LIVE ? `
+        <button class="btn btn-sm" onclick="startDraftEdit('${escapeHtml(it.path)}')">✏️ تعديل</button>
+        <button class="btn btn-sm" onclick="aiRewriteDraft('${escapeHtml(it.path)}', '${lane.rewriteStyle}')">🪄 أعد الصياغة (عامية مصرية)</button>
+        <button class="btn btn-sm" onclick="sendToCarouselByPath('${escapeHtml(it.path)}')">🎨 لـ Carousel</button>
+        <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'approved')">✅ اعتماد</button>
+        <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>
+        <button class="btn btn-sm btn-danger" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'discarded')">🗑️ رفض</button>
+      ` : "";
+
+      return `
+        <article class="card" style="border-inline-start:4px solid ${lane.accent};">
+          <div class="card-header">
+            <h2 class="card-title">${escapeHtml(it.title)}</h2>
+            <div class="badges">
+              ${laneBadge}
+              ${charCountBadge(it, activeText)}
+              ${domainBadges}
+              <span class="badge ${it.status || "pending"}">${it.status || "pending"}</span>
+            </div>
+          </div>
+          ${contextBox}
+          ${bodyHtml}
+          <div class="card-actions">
+            <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ ${variants.hasVariants ? (curVar === "deep" ? "(الأعمق)" : "(القصير)") : ""} وفتح المصدر ↗</button>
+            <button class="btn btn-sm" onclick="copyByPath('${escapeHtml(it.path)}')">📋 نسخ فقط</button>
+            ${liveControls}
+          </div>
+        </article>
+      `;
+    }
+
     function renderDrafts() {
       const allDrafts = DATA.drafts || [];
       const counts = {
@@ -1208,8 +1308,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         all: allDrafts.length
       };
 
+      const baseItems = draftStatusTab === "all"
+        ? allDrafts
+        : allDrafts.filter(d => (d.status || "pending") === draftStatusTab);
+      const filteredBase = filterItems(baseItems);
+
+      const laneCounts = {};
+      DRAFT_LANES.forEach(l => { laneCounts[l.key] = 0; });
+      filteredBase.forEach(d => { laneCounts[classifyDraftLane(d)] = (laneCounts[classifyDraftLane(d)] || 0) + 1; });
+
       const statusBar = `
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:16px;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
           <div style="display:flex;flex-wrap:wrap;gap:6px;">
             <button class="btn btn-sm ${draftStatusTab === "pending" ? "btn-primary" : ""}" onclick="setDraftStatusTab('pending')">⏳ بانتظار المراجعة (${counts.pending})</button>
             <button class="btn btn-sm ${draftStatusTab === "approved" ? "btn-primary" : ""}" onclick="setDraftStatusTab('approved')">✅ معتمد (${counts.approved})</button>
@@ -1217,7 +1326,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="btn btn-sm ${draftStatusTab === "discarded" ? "btn-primary" : ""}" onclick="setDraftStatusTab('discarded')">🗑️ مرفوض (${counts.discarded})</button>
             <button class="btn btn-sm ${draftStatusTab === "all" ? "btn-primary" : ""}" onclick="setDraftStatusTab('all')">الكل (${counts.all})</button>
           </div>
-          ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="toggleNewDraftForm()">${showNewDraftForm ? "✕ إغلاق المحرر" : "➕ مسودة جديدة (X / LinkedIn / عام)"}</button>` : ""}
+          ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="toggleNewDraftForm()">${showNewDraftForm ? "✕ إغلاق المحرر" : "➕ مسودة جديدة (X / LinkedIn)"}</button>` : ""}
+        </div>
+      `;
+
+      const laneBar = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:8px;margin-bottom:18px;padding:10px;background:var(--surface);border:1px solid var(--border);border-radius:12px;">
+          <button class="btn btn-sm ${draftLaneTab === "all" ? "btn-primary" : ""}" style="justify-content:center;padding:9px 10px;" onclick="setDraftLaneTab('all')">
+            📋 الكل مقسّم (${filteredBase.length})
+          </button>
+          ${DRAFT_LANES.filter(l => l.key !== "other" || laneCounts[l.key] > 0).map(l => `
+            <button class="btn btn-sm ${draftLaneTab === l.key ? "btn-primary" : ""}" style="justify-content:center;padding:9px 10px;border-inline-start:3px solid ${l.accent};" onclick="setDraftLaneTab('${l.key}')">
+              ${l.label} (${laneCounts[l.key] || 0})
+            </button>
+          `).join("")}
         </div>
       `;
 
@@ -1230,16 +1352,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <select id="nd-platform" onchange="updateNewDraftCounter()">
                 <option value="x">𝕏 X (Twitter)</option>
                 <option value="linkedin">in LinkedIn</option>
-                <option value="general">📝 عام / مقال / رسالة</option>
+                <option value="general">📝 عام / رسالة</option>
               </select>
             </div>
             <div>
               <label>النوع</label>
               <select id="nd-type" onchange="updateNewDraftCounter()">
-                <option value="original">تغريدة / منشور أصلي</option>
-                <option value="reply">رد / تعليق</option>
-                <option value="post">منشور LinkedIn</option>
-                <option value="thread">ثريد</option>
+                <option value="reply">رد على تغريدة (X)</option>
+                <option value="original">بوست / تغريدة أصلية (X)</option>
+                <option value="thread">ثريد (X)</option>
+                <option value="comment">تعليق على منشور (LinkedIn)</option>
+                <option value="post">منشور مقترح (LinkedIn)</option>
                 <option value="general">محتوى / رسالة عامة</option>
               </select>
             </div>
@@ -1258,10 +1381,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div><label style="font-size:0.78rem;color:var(--muted);">رابط المصدر (اختياري)</label><input id="nd-source" class="input" style="width:100%;" placeholder="https://..." /></div>
           </div>
           <label style="font-size:0.78rem;color:var(--muted);display:flex;justify-content:space-between;margin-bottom:4px;">
-            <span>نص المسودة</span>
+            <span>نص المسودة (عامية مصرية مهنية + مصطلحات تقنية)</span>
             <span id="nd-counter" class="badge">0 / 280 حرف</span>
           </label>
-          <textarea id="nd-body" required oninput="updateNewDraftCounter()" placeholder="اكتب فكرتك هنا..."></textarea>
+          <textarea id="nd-body" required oninput="updateNewDraftCounter()" placeholder="اكتب فكرتك هنا بشكل طبيعي..."></textarea>
           <div style="margin-top:10px;display:flex;gap:8px;">
             <button type="submit" class="btn btn-primary">💾 حفظ المسودة</button>
             <button type="button" class="btn" onclick="toggleNewDraftForm()">إلغاء</button>
@@ -1269,79 +1392,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </form>
       ` : "";
 
-      const baseItems = draftStatusTab === "all"
-        ? allDrafts
-        : allDrafts.filter(d => (d.status || "pending") === draftStatusTab);
-      const items = filterItems(baseItems);
-      if (!items.length) return statusBar + newForm + `<div class="empty">لا توجد مسودات في هذا القسم حالياً.</div>`;
+      if (!filteredBase.length) return statusBar + laneBar + newForm + `<div class="empty">لا توجد مسودات في هذا القسم حالياً.</div>`;
 
-      return statusBar + newForm + `<div class="cards">${items.map((it, idx) => {
-        const isEditing = editingDraftPath === it.path;
-        const variants = parseDraftVariants(it.body);
-        const curVar = selectedVariants[it.path] || "short";
-        const activeText = variants.hasVariants ? (curVar === "deep" ? variants.deep : variants.short) : variants.short;
-
-        const domainBadges = (it.domains || []).filter(Boolean).map(d =>
-          `<span class="badge ${d}">${DOMAIN_LABELS[d] || d}</span>`
-        ).join("");
-        const typeBadge = it.type ? `<span class="badge">${TYPE_LABELS[it.type] || it.type}</span>` : "";
-
-        const contextBox = it.context ? `
-          <div style="background:var(--surface-2);border-inline-start:3px solid var(--amber);padding:7px 12px;border-radius:6px;margin-bottom:10px;font-size:0.84rem;color:var(--muted);">
-            <strong style="color:var(--text);">📌 سياق المنشور الأصلي:</strong> ${escapeHtml(it.context)}
-          </div>
-        ` : "";
-
-        const variantToggle = (!isEditing && variants.hasVariants) ? `
-          <div style="display:flex;gap:6px;margin-bottom:10px;">
-            <button class="btn btn-sm ${curVar === "short" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'short')">⚡ قصير وسريع</button>
-            <button class="btn btn-sm ${curVar === "deep" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'deep')">🧠 تحليلي أعمق</button>
-          </div>
-        ` : "";
-
-        const bodyHtml = isEditing
-          ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-               <span style="font-size:0.8rem;color:var(--muted);">تعديل النص مباشرة</span>
-               <span id="edit-counter-${idx}">${charCountBadge(it, it.body)}</span>
-             </div>
-             <textarea id="draft-editor-${idx}" oninput="updateEditCounter(${idx}, '${it.platform || "x"}', '${it.type || ""}')">${escapeHtml(it.body)}</textarea>
-             <div style="margin-top:8px;display:flex;gap:8px;">
-               <button class="btn btn-sm btn-primary" onclick="saveDraftEdit('${escapeHtml(it.path)}', ${idx})">💾 حفظ التعديل</button>
-               <button class="btn btn-sm" onclick="cancelDraftEdit()">إلغاء</button>
-             </div>`
-          : `${variantToggle}<div class="md-content">${renderMarkdown(activeText)}</div>`;
-
-        const liveControls = IS_LIVE ? `
-          <button class="btn btn-sm" onclick="startDraftEdit('${escapeHtml(it.path)}')">✏️ تعديل</button>
-          <button class="btn btn-sm" onclick="aiRewriteDraft('${escapeHtml(it.path)}', '${(it.platform || "x") === "linkedin" ? "linkedin" : "short_x"}')">🪄 إعادة صياغة بالـ AI</button>
-          <button class="btn btn-sm" onclick="sendToCarouselByPath('${escapeHtml(it.path)}')">🎨 لـ Carousel</button>
-          <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'approved')">✅ اعتماد</button>
-          <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>
-          <button class="btn btn-sm btn-danger" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'discarded')">🗑️ رفض</button>
-        ` : "";
-
-        return `
-          <article class="card">
-            <div class="card-header">
-              <h2 class="card-title">${escapeHtml(it.title)}</h2>
-              <div class="badges">
-                ${platformBadge(it.platform)}
-                ${typeBadge}
-                ${charCountBadge(it, activeText)}
-                ${domainBadges}
-                <span class="badge ${it.status || "pending"}">${it.status || "pending"}</span>
+      let globalIdx = 0;
+      if (draftLaneTab === "all") {
+        const sections = DRAFT_LANES.map(lane => {
+          const group = filteredBase.filter(d => classifyDraftLane(d) === lane.key);
+          if (!group.length) return "";
+          return `
+            <section style="margin-bottom:26px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;margin-bottom:12px;background:var(--surface);border:1px solid var(--border);border-inline-start:5px solid ${lane.accent};border-radius:10px;">
+                <h3 style="margin:0;font-size:1rem;color:var(--text);">${lane.label}</h3>
+                <span class="badge" style="background:${lane.accent}22;color:${lane.accent};border-color:${lane.accent}55;">${group.length} مسودة</span>
               </div>
-            </div>
-            ${contextBox}
-            ${bodyHtml}
-            <div class="card-actions">
-              <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ ${variants.hasVariants ? (curVar === "deep" ? "(التحليلي)" : "(القصير)") : ""} وفتح المصدر ↗</button>
-              <button class="btn btn-sm" onclick="copyByPath('${escapeHtml(it.path)}')">📋 نسخ فقط</button>
-              ${liveControls}
-            </div>
-          </article>
-        `;
-      }).join("")}</div>`;
+              <div class="cards">${group.map(it => renderDraftCard(it, globalIdx++)).join("")}</div>
+            </section>
+          `;
+        }).join("");
+        return statusBar + laneBar + newForm + sections;
+      }
+
+      const items = filteredBase.filter(d => classifyDraftLane(d) === draftLaneTab);
+      if (!items.length) return statusBar + laneBar + newForm + `<div class="empty">لا توجد مسودات في هذا المسار حالياً.</div>`;
+      return statusBar + laneBar + newForm + `<div class="cards">${items.map(it => renderDraftCard(it, globalIdx++)).join("")}</div>`;
     }
 
     function renderInbox() {
@@ -1970,6 +2043,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (d.source) window.open(d.source, "_blank", "noopener");
     };
     window.setDraftStatusTab = function(st) { draftStatusTab = st; editingDraftPath = null; render(); };
+    window.setDraftLaneTab = function(lane) { draftLaneTab = lane; editingDraftPath = null; render(); };
     window.setDraftVariant = function(path, variant) { selectedVariants[path] = variant; render(); };
     window.toggleNewDraftForm = function() { showNewDraftForm = !showNewDraftForm; render(); };
     window.updateNewDraftCounter = function() {
