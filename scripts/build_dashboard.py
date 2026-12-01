@@ -770,6 +770,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let mcpTestResult = null;
     let mcpTestBusy = false;
     let feedFilterTab = "unread";
+    let feedPlatform = "all";
+    let feedDomain = "all";
+    let feedDateRange = "all";
+    let feedTopic = "";
+    let feedSort = "newest";
+    let lastFeedFilteredUnreadIds = [];
     let showNewDraftForm = false;
     let carouselTheme = "indigo";
     let carouselRawText = "عنوان الـ Carousel الرئيسي\nملخص عملي من رصد اليوم\n---\n1. النقطة الأولى\nاشرح الفكرة الرئيسية في سطرين واضحين.\n---\n2. النقطة الثانية\nأضف مثالاً أو رقماً واقعياً.\n---\nالخلاصة\nخطوة عملية واضحة لمتابعيك.";
@@ -1774,32 +1780,111 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       ` : "";
 
-      const filterBar = `
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px;">
-          <div style="display:flex;flex-wrap:wrap;gap:6px;">
-            <button class="btn btn-sm ${feedFilterTab==="unread"?"btn-primary":""}" onclick="feedFilterTab='unread';render();">⏳ غير مقروء (${counts.unread})</button>
-            <button class="btn btn-sm ${feedFilterTab==="starred"?"btn-primary":""}" onclick="feedFilterTab='starred';render();">⭐ المفضلة (${counts.starred})</button>
-            <button class="btn btn-sm ${feedFilterTab==="research"?"btn-primary":""}" onclick="feedFilterTab='research';render();">🔬 أبحاث علمية (${counts.research})</button>
-            <button class="btn btn-sm ${feedFilterTab==="all"?"btn-primary":""}" onclick="feedFilterTab='all';render();">الكل (${counts.all})</button>
-          </div>
-          ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="syncExternalNow()">🔄 اسحب الجديد الآن (PubMed / arXiv / GitHub)</button>` : ""}
-        </div>
-      `;
-
       let base = all;
       if (feedFilterTab === "unread") base = all.filter(i => !i.read);
       else if (feedFilterTab === "starred") base = all.filter(i => i.starred);
       else if (feedFilterTab === "research") base = all.filter(i => i.is_research);
 
+      const platCounts = {
+        all: base.length,
+        research: base.filter(i => (i.platform || "x") === "research").length,
+        tech: base.filter(i => (i.platform || "x") === "tech").length,
+        x: base.filter(i => (i.platform || "x") === "x").length,
+        linkedin: base.filter(i => (i.platform || "x") === "linkedin").length
+      };
+
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const nowMs = Date.now();
+      function matchDateRange(dStr) {
+        if (feedDateRange === "all") return true;
+        if (!dStr) return false;
+        if (feedDateRange === "today") return dStr === todayStr;
+        const t = Date.parse(dStr + "T00:00:00");
+        if (Number.isNaN(t)) return true;
+        const diffDays = (nowMs - t) / (1000 * 60 * 60 * 24);
+        if (feedDateRange === "48h") return diffDays <= 2.1;
+        if (feedDateRange === "7d") return diffDays <= 7.1;
+        return true;
+      }
+
       const q = document.getElementById("search-input").value.trim().toLowerCase();
-      const plat = document.getElementById("platform-filter").value;
-      const dom = document.getElementById("domain-filter").value;
-      const items = base.filter(it => {
-        if (plat !== "all" && (it.platform || "x") !== plat) return false;
-        if (dom !== "all" && !(it.domains || [it.domain]).includes(dom)) return false;
-        if (q && !`${it.title} ${it.summary_md} ${it.deep_md} ${it.url}`.toLowerCase().includes(q)) return false;
+      const topPlat = document.getElementById("platform-filter").value;
+      const topDom = document.getElementById("domain-filter").value;
+      const effPlat = feedPlatform !== "all" ? feedPlatform : topPlat;
+      const effDom = feedDomain !== "all" ? feedDomain : topDom;
+      const topicQ = feedTopic.trim().toLowerCase();
+
+      let items = base.filter(it => {
+        if (effPlat !== "all" && (it.platform || "x") !== effPlat) return false;
+        if (effDom !== "all" && !(it.domains || [it.domain]).includes(effDom)) return false;
+        if (!matchDateRange(it.date)) return false;
+        const hay = `${it.title} ${it.summary_md} ${it.deep_md} ${it.url}`.toLowerCase();
+        if (q && !hay.includes(q)) return false;
+        if (topicQ && !hay.includes(topicQ)) return false;
         return true;
       });
+
+      if (feedSort === "oldest") {
+        items = [...items].sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+      } else {
+        items = [...items].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+      }
+
+      lastFeedFilteredUnreadIds = items.filter(i => !i.read).map(i => i.id);
+      const hasActiveFeedFilters = feedPlatform !== "all" || feedDomain !== "all" || feedDateRange !== "all" || feedTopic !== "" || feedSort !== "newest" || q !== "" || topPlat !== "all" || topDom !== "all";
+
+      const TOPICS = ["FHIR", "SNOMED", "AI Agents", "LangGraph", "Clinical AI", "Guardrails", "RAG"];
+      const filterBar = `
+        <div class="card" style="padding:12px 14px;margin-bottom:14px;">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              <button class="btn btn-sm ${feedFilterTab==="unread"?"btn-primary":""}" onclick="feedFilterTab='unread';render();">⏳ غير مقروء (${counts.unread})</button>
+              <button class="btn btn-sm ${feedFilterTab==="starred"?"btn-primary":""}" onclick="feedFilterTab='starred';render();">⭐ المفضلة (${counts.starred})</button>
+              <button class="btn btn-sm ${feedFilterTab==="research"?"btn-primary":""}" onclick="feedFilterTab='research';render();">🔬 أبحاث علمية (${counts.research})</button>
+              <button class="btn btn-sm ${feedFilterTab==="all"?"btn-primary":""}" onclick="feedFilterTab='all';render();">الكل (${counts.all})</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+              <span class="badge">النتائج: ${items.length}</span>
+              ${(IS_LIVE && lastFeedFilteredUnreadIds.length > 0) ? `<button class="btn btn-sm" onclick="markFilteredFeedRead()">✓ تحديد الظاهر كمقروء (${lastFeedFilteredUnreadIds.length})</button>` : ""}
+              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="syncExternalNow()">🔄 اسحب الجديد الآن</button>` : ""}
+            </div>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px;padding-top:8px;border-top:1px solid var(--border);">
+            <span style="font-size:0.78rem;color:var(--muted);">المصدر:</span>
+            <button class="btn btn-sm ${feedPlatform==="all"?"btn-primary":""}" onclick="feedPlatform='all';render();">الكل (${platCounts.all})</button>
+            <button class="btn btn-sm ${feedPlatform==="research"?"btn-primary":""}" onclick="feedPlatform='research';render();">🔬 PubMed / arXiv (${platCounts.research})</button>
+            <button class="btn btn-sm ${feedPlatform==="tech"?"btn-primary":""}" onclick="feedPlatform='tech';render();">💻 GitHub / Tech (${platCounts.tech})</button>
+            <button class="btn btn-sm ${feedPlatform==="x"?"btn-primary":""}" onclick="feedPlatform='x';render();">𝕏 X (${platCounts.x})</button>
+            <button class="btn btn-sm ${feedPlatform==="linkedin"?"btn-primary":""}" onclick="feedPlatform='linkedin';render();">in LinkedIn (${platCounts.linkedin})</button>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
+            <select class="input" style="width:auto;min-width:170px;" onchange="feedDomain=this.value;render();">
+              <option value="all" ${feedDomain==="all"?"selected":""}>🌐 كل المجالات</option>
+              <option value="research-nursing" ${feedDomain==="research-nursing"?"selected":""}>🏥 المعلوماتية الصحية والبحث</option>
+              <option value="ai-agents" ${feedDomain==="ai-agents"?"selected":""}>🤖 AI & Agents</option>
+              <option value="automation" ${feedDomain==="automation"?"selected":""}>⚡ الإنتاجية والأتمتة</option>
+            </select>
+            <select class="input" style="width:auto;min-width:140px;" onchange="feedDateRange=this.value;render();">
+              <option value="all" ${feedDateRange==="all"?"selected":""}>📅 كل التواريخ</option>
+              <option value="today" ${feedDateRange==="today"?"selected":""}>📌 النهارده فقط</option>
+              <option value="48h" ${feedDateRange==="48h"?"selected":""}>🕒 آخر 48 ساعة</option>
+              <option value="7d" ${feedDateRange==="7d"?"selected":""}>🗓️ آخر 7 أيام</option>
+            </select>
+            <select class="input" style="width:auto;min-width:130px;" onchange="feedSort=this.value;render();">
+              <option value="newest" ${feedSort==="newest"?"selected":""}>⬇️ الأحدث أولاً</option>
+              <option value="oldest" ${feedSort==="oldest"?"selected":""}>⬆️ الأقدم أولاً</option>
+            </select>
+            ${hasActiveFeedFilters ? `<button class="btn btn-sm btn-danger" onclick="resetSmartFeedFilters()">✕ تصفير الفلاتر</button>` : ""}
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            <span style="font-size:0.78rem;color:var(--muted);">مواضيع سريعة:</span>
+            ${TOPICS.map(tp => `<button class="btn btn-sm ${feedTopic===tp?"btn-primary":""}" style="padding:3px 9px;font-size:0.75rem;" onclick="feedTopic=(feedTopic==='${tp}'?'':'${tp}');render();"># ${tp}</button>`).join("")}
+          </div>
+        </div>
+      `;
 
       if (!items.length) return quickTools + summaryPanel + citePanel + filterBar + `<div class="empty">لا توجد بطاقات مطابقة في هذا التصنيف.</div>`;
 
@@ -2275,6 +2360,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       copyText(text, "تم نسخ النص!");
       if (src) window.open(src, "_blank", "noopener");
+    };
+    window.resetSmartFeedFilters = function() {
+      feedPlatform = "all";
+      feedDomain = "all";
+      feedDateRange = "all";
+      feedTopic = "";
+      feedSort = "newest";
+      const s = document.getElementById("search-input");
+      const p = document.getElementById("platform-filter");
+      const d = document.getElementById("domain-filter");
+      if (s) s.value = "";
+      if (p) p.value = "all";
+      if (d) d.value = "all";
+      render();
+    };
+    window.markFilteredFeedRead = async function() {
+      if (!lastFeedFilteredUnreadIds.length) return;
+      try {
+        const res = await apiPost("/api/items/bulk_read", { ids: lastFeedFilteredUnreadIds });
+        showToast(`✓ تم تحديد ${res.count || lastFeedFilteredUnreadIds.length} بطاقة كمقروءة!`);
+      } catch (e) { showToast("خطأ: " + e.message); }
     };
     window.selectSkillForRunner = function(key) {
       skillRunnerKey = key;

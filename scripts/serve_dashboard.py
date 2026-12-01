@@ -278,6 +278,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "data": data})
                 return
 
+            if self.path == "/api/items/bulk_read":
+                ids = payload.get("ids", [])
+                if not isinstance(ids, list) or not ids:
+                    raise ValueError("لا توجد بطاقات لتحديدها")
+                st = load_items_state()
+                count = 0
+                for raw_id in ids[:250]:
+                    iid = str(raw_id or "").strip()
+                    if not iid:
+                        continue
+                    cur = st.get(iid, {})
+                    cur["read"] = True
+                    st[iid] = cur
+                    count += 1
+                ITEMS_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                ITEMS_STATE_PATH.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "count": count, "data": data})
+                return
+
             # --- Promote Atomic Item -> Draft or Knowledge Base ---
             if self.path == "/api/items/promote":
                 dest = str(payload.get("dest", "draft"))
