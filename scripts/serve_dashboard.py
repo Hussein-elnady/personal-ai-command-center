@@ -32,6 +32,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from academic_tools import download_paper_pdf, resolve_citation  # noqa: E402
+from style_memory import (  # noqa: E402
+    clear_style_memory,
+    format_few_shot_block,
+    record_style_example,
+)
 from ai_and_notify import (  # noqa: E402
     call_llm,
     fetch_url_text,
@@ -376,8 +381,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "linkedin": f"{base_rules}\nالمطلوب: منشور LinkedIn عملي ومقنع (مقدمة تشد الانتباه من سطرين + 3 نقاط عملية واضحة + سؤال بسيط للنقاش في الآخر، بدون مبالغات AI).",
                     "deep": f"{base_rules}\nالمطلوب: نسخة تحليلية أعمق تقنياً وعلمياً بنفس الأسلوب المصري المهني البسيط والواضح.",
                 }
+                style_to_lane = {
+                    "x_reply": "x_replies",
+                    "short_x": "x_posts",
+                    "x_post": "x_posts",
+                    "li_comment": "li_comments",
+                    "linkedin": "li_posts",
+                    "deep": "li_posts",
+                }
+                few_shot = format_few_shot_block(style_to_lane.get(style, "x_posts"), limit=3)
                 instr = style_prompts.get(style, style_prompts["short_x"])
-                rewritten = call_llm(f"{instr}\n\nالنص الأصلي:\n{text}")
+                rewritten = call_llm(f"{instr}\n\n{few_shot}النص الأصلي:\n{text}")
                 # Strip accidental AI preambles
                 rewritten = re.sub(
                     r"^(بالتأكيد[^\n]*\n+|طبعاً[^\n]*\n+|إليك[^\n]*\n+|تفضل[^\n]*\n+|أكيد[^\n]*\n+)+",
@@ -482,13 +496,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if self.path == "/api/drafts/update":
                 target = resolve_safe_path(payload["path"], "drafts")
                 meta, body = parse_frontmatter(target.read_text(encoding="utf-8"))
+                old_status = str(meta.get("status", "pending"))
+                was_edited = "body" in payload and str(payload["body"]).strip() != body.strip()
                 if "status" in payload:
                     if payload["status"] not in ("pending", "approved", "posted", "discarded"):
                         raise ValueError("Invalid status")
                     meta["status"] = payload["status"]
                 if "body" in payload:
                     body = str(payload["body"])
+                new_status = str(meta.get("status", "pending"))
+                if new_status == "posted" and old_status != "posted":
+                    meta["posted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    # Log published item into local growth_metrics.json
+                    gm = json.loads(GROWTH_PATH.read_text(encoding="utf-8")) if GROWTH_PATH.exists() else {}
+                    pub_log = gm.get("published_log", [])
+                    if not any(x.get("path") == payload["path"] for x in pub_log):
+                        pub_log.insert(0, {
+                            "path": payload["path"],
+                            "title": str(meta.get("title", ""))[:90],
+                            "platform": str(meta.get("platform", "x")),
+                            "type": str(meta.get("type", "original")),
+                            "posted_at": meta["posted_at"],
+                        })
+                        gm["published_log"] = pub_log[:100]
+                        GROWTH_PATH.parent.mkdir(parents=True, exist_ok=True)
+                        GROWTH_PATH.write_text(json.dumps(gm, ensure_ascii=False, indent=2), encoding="utf-8")
                 target.write_text(serialize_markdown(meta, body), encoding="utf-8")
+                learned = False
+                if was_edited or new_status in ("approved", "posted"):
+                    record_style_example(
+                        path=payload["path"],
+                        platform=str(meta.get("platform", "x")),
+                        draft_type=str(meta.get("type", "")),
+                        text=body,
+                        title=str(meta.get("title", "")),
+                        was_edited=was_edited,
+                        status=new_status,
+                    )
+                    learned = True
+                data = sync_static_dashboard()
+                self.send_json({"ok": True, "learned": learned, "data": data})
+                return
+
+            if self.path == "/api/style-memory/clear":
+                clear_style_memory()
                 data = sync_static_dashboard()
                 self.send_json({"ok": True, "data": data})
                 return

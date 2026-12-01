@@ -22,6 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from academic_tools import PAPERS_DIR, extract_atomic_items  # noqa: E402
 from ai_and_notify import load_public_settings  # noqa: E402
+from style_memory import get_style_memory_summary  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config" / "accounts.json"
@@ -248,6 +249,7 @@ def collect_data() -> dict[str, Any]:
     growth_metrics = load_growth_metrics()
     papers = load_downloaded_papers()
     public_settings = load_public_settings()
+    style_memory = get_style_memory_summary()
 
     total_accounts = sum(
         len(d.get("accounts", [])) for d in accounts_cfg.get("domains", {}).values()
@@ -260,6 +262,7 @@ def collect_data() -> dict[str, Any]:
         "accounts_config": accounts_cfg,
         "linkedin_config": linkedin_cfg,
         "public_settings": public_settings,
+        "style_memory": style_memory,
         "growth_metrics": growth_metrics,
         "papers": papers,
         "stats": {
@@ -746,6 +749,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let editingSkillKey = null;
     let draftStatusTab = "pending";
     let draftLaneTab = "all";
+    let showStyleMemory = false;
     let feedFilterTab = "unread";
     let showNewDraftForm = false;
     let carouselTheme = "indigo";
@@ -1290,7 +1294,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ${contextBox}
           ${bodyHtml}
           <div class="card-actions">
-            <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ ${variants.hasVariants ? (curVar === "deep" ? "(الأعمق)" : "(القصير)") : ""} وفتح المصدر ↗</button>
+            <button class="btn btn-sm btn-primary" onclick="openPublishComposer('${escapeHtml(it.path)}')">🚀 افتح نافذة النشر الجاهزة ${variants.hasVariants ? (curVar === "deep" ? "(الأعمق)" : "(القصير)") : ""} ↗</button>
             <button class="btn btn-sm" onclick="copyByPath('${escapeHtml(it.path)}')">📋 نسخ فقط</button>
             ${liveControls}
           </div>
@@ -1327,6 +1331,36 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="btn btn-sm ${draftStatusTab === "all" ? "btn-primary" : ""}" onclick="setDraftStatusTab('all')">الكل (${counts.all})</button>
           </div>
           ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="toggleNewDraftForm()">${showNewDraftForm ? "✕ إغلاق المحرر" : "➕ مسودة جديدة (X / LinkedIn)"}</button>` : ""}
+        </div>
+      `;
+
+      const sm = DATA.style_memory || { total: 0, edited_count: 0, recent: [] };
+      const styleMemBar = `
+        <div style="margin-bottom:12px;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-inline-start:4px solid #10b981;border-radius:10px;">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+            <div style="font-size:0.84rem;color:var(--text);">
+              🧠 <strong>ذاكرة الأسلوب (Self-Learning Voice):</strong>
+              <span class="badge" style="background:rgba(16,185,129,0.18);color:#6ee7b7;border-color:rgba(16,185,129,0.45);margin-inline-start:6px;">${sm.total || 0} أمثلة متعلّمة</span>
+              ${sm.edited_count ? `<span class="badge" style="margin-inline-start:4px;">✏️ ${sm.edited_count} معدّل بيدك</span>` : ""}
+              <span style="color:var(--muted);font-size:0.78rem;margin-inline-start:6px;">أي تعديل أو اعتماد لمسودة بيتحفظ تلقائياً عشان الـ AI يكتب بنفس أسلوبك المصري المرة الجاية.</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              ${(sm.total || 0) > 0 ? `<button class="btn btn-sm" onclick="toggleStyleMemoryPreview()">${showStyleMemory ? "إخفاء الأمثلة" : "عرض الأمثلة"}</button>` : ""}
+              ${(IS_LIVE && (sm.total || 0) > 0) ? `<button class="btn btn-sm btn-danger" onclick="clearStyleMemory()">🗑️ تصفير</button>` : ""}
+            </div>
+          </div>
+          ${(showStyleMemory && (sm.recent || []).length) ? `
+            <div style="margin-top:10px;display:grid;gap:6px;border-top:1px solid var(--border);padding-top:10px;">
+              ${sm.recent.map(ex => `
+                <div style="font-size:0.8rem;padding:7px 10px;background:var(--surface-2);border-radius:8px;color:var(--muted);">
+                  <strong style="color:var(--text);">${escapeHtml(ex.title || ex.lane)}</strong>
+                  <span class="badge" style="margin-inline-start:6px;">${escapeHtml(ex.lane)}</span>
+                  ${ex.was_edited ? `<span class="badge" style="margin-inline-start:4px;">✏️ معدّل</span>` : ""}
+                  <div style="margin-top:4px;color:var(--text);white-space:pre-line;">${escapeHtml((ex.text || "").slice(0, 220))}${(ex.text || "").length > 220 ? "..." : ""}</div>
+                </div>
+              `).join("")}
+            </div>
+          ` : ""}
         </div>
       `;
 
@@ -1392,7 +1426,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </form>
       ` : "";
 
-      if (!filteredBase.length) return statusBar + laneBar + newForm + `<div class="empty">لا توجد مسودات في هذا القسم حالياً.</div>`;
+      if (!filteredBase.length) return statusBar + styleMemBar + laneBar + newForm + `<div class="empty">لا توجد مسودات في هذا القسم حالياً.</div>`;
 
       let globalIdx = 0;
       if (draftLaneTab === "all") {
@@ -1409,12 +1443,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </section>
           `;
         }).join("");
-        return statusBar + laneBar + newForm + sections;
+        return statusBar + styleMemBar + laneBar + newForm + sections;
       }
 
       const items = filteredBase.filter(d => classifyDraftLane(d) === draftLaneTab);
-      if (!items.length) return statusBar + laneBar + newForm + `<div class="empty">لا توجد مسودات في هذا المسار حالياً.</div>`;
-      return statusBar + laneBar + newForm + `<div class="cards">${items.map(it => renderDraftCard(it, globalIdx++)).join("")}</div>`;
+      if (!items.length) return statusBar + styleMemBar + laneBar + newForm + `<div class="empty">لا توجد مسودات في هذا المسار حالياً.</div>`;
+      return statusBar + styleMemBar + laneBar + newForm + `<div class="cards">${items.map(it => renderDraftCard(it, globalIdx++)).join("")}</div>`;
     }
 
     function renderInbox() {
@@ -2086,14 +2120,72 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     };
     window.startDraftEdit = function(path) { editingDraftPath = path; render(); };
     window.cancelDraftEdit = function() { editingDraftPath = null; render(); };
+    window.openPublishComposer = function(path) {
+      const d = findDraftByPath(path);
+      if (!d) return;
+      const text = getActiveDraftText(d).trim();
+      const plat = String(d.platform || "x").toLowerCase();
+      const typ = String(d.type || "").toLowerCase();
+      const src = String(d.source || "").trim();
+
+      if (plat === "x") {
+        copyText(text, "تم نسخ النص وفتح نافذة X الجاهزة للنشر!");
+        if (typ === "reply") {
+          const m = src.match(/status\/(\d+)/);
+          if (m) {
+            window.open(`https://x.com/intent/tweet?in_reply_to=${m[1]}&text=${encodeURIComponent(text)}`, "_blank", "noopener");
+            return;
+          }
+        }
+        if (typ === "quote" && src) {
+          window.open(`https://x.com/intent/tweet?text=${encodeURIComponent(text)}&url=${encodeURIComponent(src)}`, "_blank", "noopener");
+          return;
+        }
+        window.open(`https://x.com/intent/tweet?text=${encodeURIComponent(text)}`, "_blank", "noopener");
+        return;
+      }
+
+      if (plat === "linkedin") {
+        if ((typ === "comment" || typ === "reply" || typ === "dm_reply") && src) {
+          copyText(text, "تم نسخ التعليق وفتح منشور LinkedIn — اعمل Ctrl+V مباشرة!");
+          window.open(src, "_blank", "noopener");
+          return;
+        }
+        copyText(text, "تم نسخ المنشور وفتح نافذة النشر في LinkedIn — اعمل Ctrl+V مباشرة!");
+        window.open("https://www.linkedin.com/feed/?shareActive=true", "_blank", "noopener");
+        return;
+      }
+
+      copyText(text, "تم نسخ النص!");
+      if (src) window.open(src, "_blank", "noopener");
+    };
+    window.toggleStyleMemoryPreview = function() { showStyleMemory = !showStyleMemory; render(); };
+    window.clearStyleMemory = async function() {
+      if (!confirm("تصفير ذاكرة الأسلوب المتعلّمة بالكامل؟")) return;
+      try { await apiPost("/api/style-memory/clear", {}); showStyleMemory = false; showToast("تم تصفير ذاكرة الأسلوب."); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
     window.saveDraftEdit = async function(path, idx) {
       const body = document.getElementById(`draft-editor-${idx}`).value;
       editingDraftPath = null;
-      try { await apiPost("/api/drafts/update", { path, body }); showToast("تم حفظ التعديل!"); }
+      try { await apiPost("/api/drafts/update", { path, body }); showToast("💾 تم حفظ التعديل وتعلّم أسلوبك في ذاكرة الأسلوب!"); }
       catch (e) { showToast("خطأ: " + e.message); }
     };
     window.updateDraftStatus = async function(path, status) {
-      try { await apiPost("/api/drafts/update", { path, status }); showToast("تم تحديث حالة المسودة: " + status); }
+      const d = findDraftByPath(path);
+      if (status === "approved" && d) {
+        copyText(getActiveDraftText(d).trim(), "");
+      }
+      try {
+        await apiPost("/api/drafts/update", { path, status });
+        if (status === "approved") {
+          showToast("✅ تم الاعتماد + الحفظ في ذاكرة الأسلوب + نسخ النص! اضغط «افتح نافذة النشر الجاهزة»");
+        } else if (status === "posted") {
+          showToast("🚀 تم التسجيل كـ «تم النشر» وإضافته لإحصائيات النمو!");
+        } else {
+          showToast("تم تحديث حالة المسودة: " + status);
+        }
+      }
       catch (e) { showToast("خطأ: " + e.message); }
     };
     window.updateInboxStatus = async function(path, status) {

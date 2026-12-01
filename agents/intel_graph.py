@@ -33,6 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from ai_and_notify import call_llm  # noqa: E402
 from build_dashboard import main as rebuild_dashboard, serialize_markdown  # noqa: E402
+from style_memory import format_few_shot_block  # noqa: E402
 
 SOURCES_PATH = ROOT / "config" / "sources.json"
 SEEN_URLS_PATH = ROOT / "state" / "seen_urls.json"
@@ -382,6 +383,7 @@ def drafts_and_publish_node(state: IntelState) -> dict[str, Any]:
         stamp = datetime.now().strftime("%H%M%S")
         target_platform = "linkedin" if top.get("channel") in ("pubmed", "arxiv") else "x"
         target_type = "post" if target_platform == "linkedin" else "original"
+        few_shot = format_few_shot_block("li_posts" if target_platform == "linkedin" else "x_posts", limit=3)
         try:
             draft_body = call_llm(
                 "اكتب مسودة منشور بالعامية المصرية المهنية الذكية (زي استشاري ومهندس مصري بيتكلم مع زمايله بشكل طبيعي ومباشر) مع الحفاظ على كل المصطلحات التقنية والطبية بالإنجليزية زي ما هي (مثل RAG, AI Agents, MCP, FHIR, EHR, Guardrails).\n"
@@ -390,6 +392,7 @@ def drafts_and_publish_node(state: IntelState) -> dict[str, Any]:
                 "- ممنوع عبارات الذكاء الاصطناعي المعلّبة: 'في عالم يتسارع'، 'ثورة حقيقية'، 'يفتح آفاقاً جديدة'، 'نقلة نوعية'، 'ورقتنا الجديدة'، 'في الختام'.\n"
                 "- اتكلم عن الورقة أو الأداة بصيغة قارئ/خبير بينقل الفائدة العملية ('ورقة جديدة...' أو 'أداة لطيفة شفتها النهارده...') مش كأنك مؤلفها.\n"
                 "- ممنوع الإيموجي الكتير (صفر في النسخة القصيرة، وبالكتير 1 في الطويلة) وممنوع هاشتاجات جوه نص الكلام.\n\n"
+                f"{few_shot}"
                 "الصيغة المطلوبة بالظبط:\n"
                 "<!-- VARIANT_SHORT -->\n(تغريدة قصيرة ومركّزة أقل من 240 حرف بالعامية المصرية المهنية + المصطلحات الإنجليزية)\n<!-- END_VARIANT_SHORT -->\n\n"
                 "<!-- VARIANT_DEEP -->\n(منشور عملي من 4-6 سطور بالعامية المصرية المهنية فيه الزتونة + ليه الموضوع يهمنا عملياً + سؤال بسيط للنقاش)\n<!-- END_VARIANT_DEEP -->\n\n"
