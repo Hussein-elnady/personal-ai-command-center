@@ -691,9 +691,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <section class="toolbar" id="toolbar" style="display:none;">
         <input type="text" id="search-input" class="input" placeholder="ابحث في العناوين والمحتوى والأبحاث والأدوات..." />
         <select id="platform-filter">
-          <option value="all">كل المصادر (6 قنوات)</option>
+          <option value="all">كل المصادر (7 قنوات)</option>
           <option value="x">𝕏 X (Twitter)</option>
           <option value="linkedin">in LinkedIn</option>
+          <option value="gmail">📧 Gmail</option>
           <option value="research">🔬 أبحاث (PubMed / arXiv)</option>
           <option value="tech">💻 كود ومدونات (GitHub / Tech)</option>
           <option value="general">📝 عام / مقال</option>
@@ -755,6 +756,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       "comment": "تعليق مهني (LinkedIn)",
       "post": "منشور (LinkedIn)",
       "dm_reply": "رد رسالة خاصة (DM)",
+      "email_reply": "رد بريد إلكتروني (Gmail)",
       "general": "محتوى / مقال / رسالة"
     };
 
@@ -785,6 +787,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function platformBadge(p) {
       if (p === "linkedin") return `<span class="badge" style="background:rgba(10,102,194,0.22);color:#7dd3fc;border-color:rgba(10,102,194,0.5);">in LinkedIn</span>`;
+      if (p === "gmail") return `<span class="badge" style="background:rgba(234,67,53,0.2);color:#fca5a5;border-color:rgba(234,67,53,0.5);">📧 Gmail</span>`;
       if (p === "research") return `<span class="badge" style="background:rgba(16,185,129,0.2);color:#6ee7b7;border-color:rgba(16,185,129,0.5);">🔬 PubMed / arXiv</span>`;
       if (p === "tech") return `<span class="badge" style="background:rgba(245,158,11,0.2);color:#fcd34d;border-color:rgba(245,158,11,0.5);">💻 GitHub / Tech</span>`;
       if (p === "general") return `<span class="badge" style="background:rgba(168,85,247,0.2);color:#d8b4fe;border-color:rgba(168,85,247,0.45);">📝 عام</span>`;
@@ -1721,6 +1724,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <h3 class="card-title" style="margin:0;">📲 إشعارات الموبايل (Telegram & Email)</h3>
               <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Bot Token ${s.has_telegram_bot_token ? "✅" : ""}</label><input id="set-tg-token" class="input" style="width:100%;" value="${escapeHtml(s.telegram_bot_token || "")}" placeholder="123456:ABC-DEF..." /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Chat ID</label><input id="set-tg-chat" class="input" style="width:100%;" value="${escapeHtml(s.telegram_chat_id || "")}" placeholder="123456789" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Gmail Address (SMTP User)</label><input id="set-smtp-user" class="input" style="width:100%;" value="${escapeHtml(s.smtp_user || "")}" placeholder="yourname@gmail.com" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Gmail App Password ${s.has_smtp_password ? "✅ (محفوظ)" : "(من إعدادات أمان Google)"}</label><input id="set-smtp-pass" class="input" style="width:100%;" value="${escapeHtml(s.smtp_password || "")}" placeholder="xxxx xxxx xxxx xxxx" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">البريد المستلم (Email To — اختياري)</label><input id="set-email-to" class="input" style="width:100%;" value="${escapeHtml(s.email_to || "")}" placeholder="you@gmail.com" /></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
                 ${IS_LIVE ? `<button type="submit" class="btn btn-primary">💾 حفظ الإعدادات</button>
@@ -2146,6 +2151,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           local_model: document.getElementById("set-local-model").value.trim(),
           telegram_bot_token: document.getElementById("set-tg-token").value.trim(),
           telegram_chat_id: document.getElementById("set-tg-chat").value.trim(),
+          smtp_user: document.getElementById("set-smtp-user").value.trim(),
+          smtp_password: document.getElementById("set-smtp-pass").value.trim(),
           email_to: document.getElementById("set-email-to").value.trim()
         });
         showToast(r.message || "تم الحفظ!");

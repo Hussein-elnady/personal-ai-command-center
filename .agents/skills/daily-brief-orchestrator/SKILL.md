@@ -29,9 +29,17 @@ Always read `config/accounts.json`, `config/linkedin.json`, `config/sources.json
    - Run `python scripts/fetch_external_intel.py` to pull fresh deduplicated
      items from `PubMed/EuropePMC`, `arXiv`, `GitHub`, `Hacker News`, and `RSS`
      into `state/latest_external_intel.json`.
-2. **Deep Social Harvesting (`browser` subagent, read-only)**:
+2. **Deep Social & Email Harvesting (Read-Only)**:
    - X 3-Track Scan + LinkedIn 3-Track & Inbox/VIP Scan (ignoring `muted_accounts`
      and `state/seen_urls.json`).
+   - **Gmail Safe Triage (`gmail readonly search`)**:
+     * **Newsletters & Scholar/PubMed/GitHub Alerts** -> Summarize into
+       Two-Layer Deep Cards (`digests/YYYY-MM-DD-gmail.md`, `platform: gmail`).
+     * **Actionable Work / Conferences / Opportunities / Deadlines** -> Private
+       alert in `inbox/` + `email_reply` draft in `drafts/` (`status: pending`,
+       NEVER auto-send!).
+     * **Banks, OTPs, Personal Receipts & Promos** -> STRICTLY IGNORE; never
+       read bodies or write a single character to disk.
 3. **Write Two-Layer Deep Digests**:
    - Save `digests/YYYY-MM-DD-x.md`, `digests/YYYY-MM-DD-linkedin.md`,
      `digests/YYYY-MM-DD-research.md`, and `digests/YYYY-MM-DD-github-tech.md`.
