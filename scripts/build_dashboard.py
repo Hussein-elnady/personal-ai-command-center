@@ -1238,6 +1238,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let playbookGenBusy = false;
     let showNewDraftForm = false;
     let carouselTheme = "indigo";
+    let carouselRatio = "1/1";
+    let carouselFontScale = "md";
+    let carouselMode = "carousel";
+    let carouselGenBusy = false;
+    let carouselTopic = "";
+    let carouselContext = "";
     let carouselRawText = "عنوان الـ Carousel الرئيسي\nملخص عملي من رصد اليوم\n---\n1. النقطة الأولى\nاشرح الفكرة الرئيسية في سطرين واضحين.\n---\n2. النقطة الثانية\nأضف مثالاً أو رقماً واقعياً.\n---\nالخلاصة\nخطوة عملية واضحة لمتابعيك.";
     let citationModalData = null;
     let quickUrlSummary = null;
@@ -2414,31 +2420,63 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }).join("")}</div>`;
     }
 
+    const CAROUSEL_THEMES = {
+      indigo:  { name: "🌌 Indigo Tech",     bg: "linear-gradient(135deg,#0f172a 0%,#1e1b4b 100%)", flatBg: "#131736", text: "#f8fafc", accent: "#818cf8", border: "#312e81", pill: "rgba(129,140,248,0.16)" },
+      emerald: { name: "🏥 Clinical Emerald",bg: "linear-gradient(135deg,#06241f 0%,#064e3b 100%)", flatBg: "#063b2f", text: "#ecfdf5", accent: "#34d399", border: "#065f46", pill: "rgba(52,211,153,0.16)" },
+      ocean:   { name: "🌊 Ocean Health",    bg: "linear-gradient(135deg,#082f49 0%,#0f172a 100%)", flatBg: "#0c334f", text: "#f0f9ff", accent: "#38bdf8", border: "#0369a1", pill: "rgba(56,189,248,0.16)" },
+      gold:    { name: "🖤 Midnight Gold",   bg: "linear-gradient(135deg,#111111 0%,#272112 100%)", flatBg: "#18150f", text: "#fafaf9", accent: "#fbbf24", border: "#78350f", pill: "rgba(251,191,36,0.16)" },
+      light:   { name: "📄 Clean Light",     bg: "linear-gradient(135deg,#ffffff 0%,#f1f5f9 100%)", flatBg: "#ffffff", text: "#0f172a", accent: "#4f46e5", border: "#cbd5e1", pill: "rgba(79,70,229,0.1)" }
+    };
+
+    function formatSlideBodyHtml(rest, t, scale) {
+      const sz = scale === "sm" ? "0.82rem" : (scale === "lg" ? "1.02rem" : "0.9rem");
+      const lines = String(rest || "").split("\n");
+      return lines.map(ln => {
+        const s = ln.trim();
+        if (!s) return `<div style="height:6px;"></div>`;
+        let html = escapeHtml(s)
+          .replace(/\*\*(.+?)\*\*/g, `<strong style="color:${t.accent};">$1</strong>`)
+          .replace(/`([^`]+)`/g, `<code style="background:${t.pill};color:${t.accent};padding:1px 6px;border-radius:4px;font-size:0.86em;">$1</code>`);
+        if (s.startsWith(">")) {
+          return `<div style="background:${t.pill};border-inline-start:3px solid ${t.accent};padding:8px 12px;border-radius:8px;margin:6px 0;font-size:${sz};line-height:1.55;">${html.replace(/^&gt;\s*/, "")}</div>`;
+        }
+        if (/^[-•*]\s+/.test(s)) {
+          return `<div style="display:flex;gap:7px;align-items:flex-start;margin:4px 0;font-size:${sz};line-height:1.55;"><span style="color:${t.accent};font-weight:700;">●</span><span>${html.replace(/^[-•*]\s+/, "")}</span></div>`;
+        }
+        return `<div style="font-size:${sz};line-height:1.6;margin:3px 0;">${html}</div>`;
+      }).join("");
+    }
+
     function buildCarouselGridHtml() {
-      const themes = {
-        indigo: { bg: "linear-gradient(135deg,#0f172a 0%,#1e1b4b 100%)", text: "#f8fafc", accent: "#818cf8", border: "#312e81" },
-        emerald: { bg: "linear-gradient(135deg,#06241f 0%,#064e3b 100%)", text: "#ecfdf5", accent: "#34d399", border: "#065f46" },
-        light: { bg: "linear-gradient(135deg,#ffffff 0%,#f1f5f9 100%)", text: "#0f172a", accent: "#4f46e5", border: "#cbd5e1" }
-      };
-      const t = themes[carouselTheme] || themes.indigo;
+      const t = CAROUSEL_THEMES[carouselTheme] || CAROUSEL_THEMES.indigo;
       const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
       const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
       const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      const ratioCss = carouselRatio === "4/5" ? "4/5" : (carouselRatio === "9/16" ? "9/16" : "1/1");
+      const hSize = carouselFontScale === "sm" ? "1.05rem" : (carouselFontScale === "lg" ? "1.32rem" : "1.18rem");
+
       return slides.map((sl, i) => {
         const lines = sl.split("\n");
-        const heading = lines[0] || "";
+        const heading = (lines[0] || "").replace(/^#+\s*/, "");
         const rest = lines.slice(1).join("\n");
+        const isCover = slides.length > 1 && i === 0;
+        const isLast = slides.length > 1 && i === slides.length - 1;
+        const roleTag = isCover ? "COVER" : (isLast ? "CTA / SUMMARY" : `${i + 1} / ${slides.length}`);
+
         return `
-          <div style="aspect-ratio:1/1;background:${t.bg};color:${t.text};border:1px solid ${t.border};border-radius:14px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
-            <div style="display:flex;justify-content:space-between;font-size:0.75rem;opacity:0.8;">
-              <span>${escapeHtml(ownerHandle)}</span>
-              <span style="color:${t.accent};font-weight:700;">${i + 1} / ${slides.length}</span>
+          <div style="aspect-ratio:${ratioCss};background:${t.bg};color:${t.text};border:1px solid ${t.border};border-radius:16px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 8px 24px rgba(0,0,0,0.22);overflow:hidden;">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;opacity:0.85;">
+              <span style="font-weight:600;">${escapeHtml(ownerHandle)}</span>
+              <span style="background:${t.pill};color:${t.accent};padding:2px 9px;border-radius:999px;font-weight:700;">${roleTag}</span>
             </div>
-            <div>
-              <h3 style="margin:0 0 10px;font-size:1.15rem;color:${t.accent};line-height:1.4;">${escapeHtml(heading)}</h3>
-              <div style="font-size:0.9rem;line-height:1.65;white-space:pre-line;">${escapeHtml(rest)}</div>
+            <div style="${isCover ? "text-align:center;margin:auto 0;" : ""}">
+              <h3 style="margin:0 0 12px;font-size:${isCover ? "1.35rem" : hSize};color:${t.accent};line-height:1.38;">${escapeHtml(heading)}</h3>
+              <div>${formatSlideBodyHtml(rest, t, carouselFontScale)}</div>
             </div>
-            <div style="font-size:0.74rem;opacity:0.75;border-top:1px solid ${t.border};padding-top:8px;">${escapeHtml(brandTag)}</div>
+            <div style="font-size:0.72rem;opacity:0.78;border-top:1px solid ${t.border};padding-top:8px;display:flex;justify-content:space-between;">
+              <span>${escapeHtml(brandTag)}</span>
+              <span>${isCover ? "⬅️ اسحب للتفاصيل" : (isLast ? "💬 شاركنا رأيك" : `${i + 1}/${slides.length}`)}</span>
+            </div>
           </div>
         `;
       }).join("");
@@ -2446,27 +2484,63 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function renderCarouselStudio() {
       const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
-      const draftOptions = (DATA.drafts || []).map((d, i) => `<option value="d:${i}">${escapeHtml(d.title)}</option>`).join("");
-      const pbOptions = (DATA.playbooks || []).map((p, i) => `<option value="p:${i}">[Playbook] ${escapeHtml(p.title)}</option>`).join("");
+      const draftOptions = (DATA.drafts || []).map((d, i) => `<option value="d:${i}">[مسودة] ${escapeHtml(d.title)}</option>`).join("");
+      const pbOptions = (DATA.playbooks || []).map((p, i) => `<option value="p:${i}">[Action Lab] ${escapeHtml(p.title)}</option>`).join("");
+      const feedOptions = (DATA.atomic_items || []).slice(0, 15).map((a, i) => `<option value="f:${i}">[Smart Feed] ${escapeHtml((a.title || "").slice(0, 60))}</option>`).join("");
 
-      return `
-        <div class="card" style="margin-bottom:16px;">
-          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px;">
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <select onchange="loadIntoCarousel(this.value)" style="max-width:300px;">
-                <option value="">📥 استيراد سريع من مسودة أو دليل...</option>
-                ${draftOptions}${pbOptions}
-              </select>
-              <button class="btn btn-sm ${carouselTheme==="indigo"?"btn-primary":""}" onclick="carouselTheme='indigo';render();">🌌 Indigo Tech</button>
-              <button class="btn btn-sm ${carouselTheme==="emerald"?"btn-primary":""}" onclick="carouselTheme='emerald';render();">🏥 Clinical Emerald</button>
-              <button class="btn btn-sm ${carouselTheme==="light"?"btn-primary":""}" onclick="carouselTheme='light';render();">📄 Clean Light</button>
+      const aiArchitect = IS_LIVE ? `
+        <form class="card" style="margin-bottom:14px;border-inline-start:4px solid var(--accent);" onsubmit="generateCarouselAi(event)">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <h3 class="card-title" style="margin:0;">🤖 مصمم الـ Carousel والانفوجرافيك بالذكاء الاصطناعي</h3>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-sm ${carouselMode==="carousel"?"btn-primary":""}" onclick="carouselMode='carousel';render();">🎠 Carousel (5-6 شرائح)</button>
+              <button type="button" class="btn btn-sm ${carouselMode==="infographic"?"btn-primary":""}" onclick="carouselMode='infographic';carouselRatio='9/16';render();">📊 انفوجرافيك شريحة واحدة</button>
             </div>
-            <button id="export-carousel-btn" class="btn btn-primary" onclick="exportCarouselPdf()">🖨️ تصدير PDF جاهز لـ LinkedIn (${slides.length} شرائح)</button>
           </div>
-          <label style="font-size:0.8rem;color:var(--muted);display:block;margin-bottom:4px;">اكتب محتوى الشرائح وافصل بين كل شريحة والتانية بـ <code>---</code> في سطر مستقل:</label>
-          <textarea id="carousel-textarea" style="min-height:170px;" oninput="carouselRawText=this.value;renderCarouselPreview();">${escapeHtml(carouselRawText)}</textarea>
+          <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;">
+            <div>
+              <label style="font-size:0.76rem;color:var(--muted);display:block;margin-bottom:4px;">موضوع الشرائح / الانفوجرافيك</label>
+              <input id="car-ai-topic" class="input" style="width:100%;" value="${escapeHtml(carouselTopic)}" oninput="carouselTopic=this.value" placeholder="مثلاً: 5 أخطاء في توثيق الـ Ambient AI بالمستشفيات..." />
+            </div>
+            <div>
+              <label style="font-size:0.76rem;color:var(--muted);display:block;margin-bottom:4px;">أو اسحب محتوى من بطاقة / مسودة / دليل</label>
+              <select class="input" style="width:100%;" onchange="loadIntoCarousel(this.value)">
+                <option value="">📥 استيراد سريع من النظام...</option>
+                ${feedOptions}${draftOptions}${pbOptions}
+              </select>
+            </div>
+            <button type="submit" class="btn btn-primary" ${carouselGenBusy ? "disabled" : ""}>${carouselGenBusy ? "⏳ جاري التصميم..." : "🪄 صمّم بالـ AI"}</button>
+          </div>
+        </form>
+      ` : "";
+
+      return aiArchitect + `
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${Object.entries(CAROUSEL_THEMES).map(([k, th]) => `
+                <button class="btn btn-sm ${carouselTheme===k?"btn-primary":""}" onclick="carouselTheme='${k}';render();">${th.name}</button>
+              `).join("")}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <button id="export-carousel-png-btn" class="btn btn-sm btn-success" onclick="exportCarouselPngs()">🖼️ تحميل PNGs (${slides.length})</button>
+              <button id="export-carousel-btn" class="btn btn-sm btn-primary" onclick="exportCarouselPdf()">🖨️ تصدير PDF (${slides.length} شرائح)</button>
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px;padding-top:8px;border-top:1px solid var(--border);">
+            <span style="font-size:0.78rem;color:var(--muted);">المقاس:</span>
+            <button class="btn btn-sm ${carouselRatio==="1/1"?"btn-primary":""}" onclick="carouselRatio='1/1';render();">⬛ 1:1 مربع</button>
+            <button class="btn btn-sm ${carouselRatio==="4/5"?"btn-primary":""}" onclick="carouselRatio='4/5';render();">📱 4:5 LinkedIn طولي</button>
+            <button class="btn btn-sm ${carouselRatio==="9/16"?"btn-primary":""}" onclick="carouselRatio='9/16';render();">📊 9:16 انفوجرافيك</button>
+            <span style="font-size:0.78rem;color:var(--muted);margin-inline-start:8px;">الخط:</span>
+            <button class="btn btn-sm ${carouselFontScale==="sm"?"btn-primary":""}" onclick="carouselFontScale='sm';render();">S</button>
+            <button class="btn btn-sm ${carouselFontScale==="md"?"btn-primary":""}" onclick="carouselFontScale='md';render();">M</button>
+            <button class="btn btn-sm ${carouselFontScale==="lg"?"btn-primary":""}" onclick="carouselFontScale='lg';render();">L</button>
+          </div>
+          <label style="font-size:0.8rem;color:var(--muted);display:block;margin-bottom:4px;">محرر الشرائح (افصل بين الشرائح بـ <code>---</code>، يدعم <code>**عريض**</code> و <code>- نقاط</code> و <code>&gt; مربع تمييز</code>):</label>
+          <textarea id="carousel-textarea" style="min-height:175px;" oninput="carouselRawText=this.value;renderCarouselPreview();">${escapeHtml(carouselRawText)}</textarea>
         </div>
-        <div id="carousel-preview-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px;">
+        <div id="carousel-preview-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(275px,1fr));gap:16px;">
           ${buildCarouselGridHtml()}
         </div>
       `;
@@ -3457,35 +3531,92 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     window.loadIntoCarousel = function(val) {
       if (!val) return;
       const [kind, idx] = val.split(":");
-      const item = kind === "d" ? (DATA.drafts || [])[+idx] : (DATA.playbooks || [])[+idx];
+      let item = null, txt = "";
+      if (kind === "d") { item = (DATA.drafts || [])[+idx]; txt = item ? getActiveDraftText(item) : ""; }
+      else if (kind === "p") { item = (DATA.playbooks || [])[+idx]; txt = item ? item.body : ""; }
+      else if (kind === "f") { item = (DATA.atomic_items || [])[+idx]; txt = item ? (item.summary_md + "\n\n" + (item.deep_md || "")) : ""; }
       if (!item) return;
-      const txt = kind === "d" ? getActiveDraftText(item) : item.body;
+      carouselTopic = item.title || "";
+      carouselContext = txt;
       carouselRawText = [item.title, ...txt.split(/\n\n+/).slice(0, 5)].join("\n---\n");
       render();
+    };
+    window.generateCarouselAi = async function(ev) {
+      ev.preventDefault();
+      const tInp = document.getElementById("car-ai-topic");
+      if (tInp) carouselTopic = tInp.value.trim();
+      if (!carouselTopic && !carouselContext) { showToast("اكتب موضوعاً أو اختر محتوى من القائمة!"); return; }
+      carouselGenBusy = true;
+      render();
+      try {
+        const res = await apiPost("/api/carousel/generate", {
+          mode: carouselMode,
+          topic: carouselTopic,
+          context: carouselContext
+        });
+        if (res.slides_text) carouselRawText = res.slides_text;
+        showToast("✨ تم تصميم الشرائح بالذكاء الاصطناعي بنجاح!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+      finally { carouselGenBusy = false; render(); }
     };
     window.renderCarouselPreview = function() {
       const grid = document.getElementById("carousel-preview-grid");
       if (!grid) return;
       grid.innerHTML = buildCarouselGridHtml();
+      const count = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean).length;
       const exportBtn = document.getElementById("export-carousel-btn");
-      if (exportBtn) {
-        const count = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean).length;
-        exportBtn.textContent = `🖨️ تصدير PDF جاهز لـ LinkedIn (${count} شرائح)`;
+      if (exportBtn) exportBtn.textContent = `🖨️ تصدير PDF (${count} شرائح)`;
+      const pngBtn = document.getElementById("export-carousel-png-btn");
+      if (pngBtn) pngBtn.textContent = `🖼️ تحميل PNGs (${count})`;
+    };
+    window.exportCarouselPngs = async function() {
+      const t = CAROUSEL_THEMES[carouselTheme] || CAROUSEL_THEMES.indigo;
+      const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
+      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
+      const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      const w = 1080;
+      const h = carouselRatio === "4/5" ? 1350 : (carouselRatio === "9/16" ? 1920 : 1080);
+      showToast(`⏳ جاري تصدير ${slides.length} صورة PNG عالية الدقة...`);
+      for (let i = 0; i < slides.length; i++) {
+        const lines = slides[i].split("\n");
+        const heading = (lines[0] || "").replace(/^#+\s*/, "");
+        const rest = lines.slice(1).join("\n");
+        const isCover = slides.length > 1 && i === 0;
+        const isLast = slides.length > 1 && i === slides.length - 1;
+        const roleTag = isCover ? "COVER" : (isLast ? "CTA / SUMMARY" : `${i + 1} / ${slides.length}`);
+        const svgHtml = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" dir="rtl" style="width:${w}px;height:${h}px;background:${t.flatBg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;font-family:'Segoe UI',Tahoma,sans-serif;"><div style="display:flex;justify-content:space-between;align-items:center;font-size:28px;opacity:0.85;"><span>${escapeHtml(ownerHandle)}</span><span style="color:${t.accent};font-weight:700;">${roleTag}</span></div><div style="${isCover ? "text-align:center;margin:auto 0;" : ""}"><h1 style="margin:0 0 28px;font-size:${isCover ? 64 : 52}px;color:${t.accent};line-height:1.35;">${escapeHtml(heading)}</h1><div style="font-size:34px;line-height:1.65;white-space:pre-line;">${escapeHtml(rest)}</div></div><div style="font-size:24px;opacity:0.78;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between;"><span>${escapeHtml(brandTag)}</span><span>${i + 1} / ${slides.length}</span></div></div></foreignObject></svg>`;
+        const blob = new Blob([svgHtml], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        await new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement("canvas");
+            canvas.width = w; canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0);
+            URL.revokeObjectURL(url);
+            const a = document.createElement("a");
+            a.download = `carousel-slide-${i + 1}.png`;
+            a.href = canvas.toDataURL("image/png");
+            a.click();
+            resolve();
+          };
+          img.onerror = () => { URL.revokeObjectURL(url); resolve(); };
+          img.src = url;
+        });
       }
+      showToast(`🖼️ تم تحميل ${slides.length} صور PNG بنجاح!`);
     };
     window.exportCarouselPdf = function() {
-      const themes = {
-        indigo: { bg: "#131736", text: "#f8fafc", accent: "#818cf8", border: "#312e81" },
-        emerald: { bg: "#063b2f", text: "#ecfdf5", accent: "#34d399", border: "#065f46" },
-        light: { bg: "#ffffff", text: "#0f172a", accent: "#4f46e5", border: "#cbd5e1" }
-      };
-      const t = themes[carouselTheme] || themes.indigo;
+      const t = CAROUSEL_THEMES[carouselTheme] || CAROUSEL_THEMES.indigo;
       const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
       const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
       const ownerName = DATA.accounts_config.owner_name || ownerHandle;
       const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      const w = 1080;
+      const h = carouselRatio === "4/5" ? 1350 : (carouselRatio === "9/16" ? 1920 : 1080);
       const win = window.open("", "_blank");
-      win.document.write(`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>LinkedIn Carousel — ${escapeHtml(ownerHandle)}</title><style>@page{size:1080px 1080px;margin:0}body{margin:0;font-family:"Segoe UI","Cairo",Tahoma,sans-serif;background:#000}.slide{width:1080px;height:1080px;page-break-after:always;background:${t.bg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between}.hdr{display:flex;justify-content:space-between;font-size:28px;opacity:.85}.ttl{font-size:54px;color:${t.accent};margin:0 0 32px;line-height:1.35}.bdy{font-size:36px;line-height:1.7;white-space:pre-line}.ftr{font-size:26px;opacity:.8;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between}</style></head><body>${slides.map((sl,i)=>{const ls=sl.split("\n");return`<div class="slide"><div class="hdr"><span>${escapeHtml(ownerHandle)}</span><strong style="color:${t.accent}">${i+1} / ${slides.length}</strong></div><div><h1 class="ttl">${escapeHtml(ls[0]||"")}</h1><div class="bdy">${escapeHtml(ls.slice(1).join("\n"))}</div></div><div class="ftr"><span>${escapeHtml(ownerName)} • ${escapeHtml(brandTag)}</span><span>LinkedIn Carousel</span></div></div>`}).join("")}<script>setTimeout(()=>window.print(),300)<\/script></body></html>`);
+      win.document.write(`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>LinkedIn Carousel — ${escapeHtml(ownerHandle)}</title><style>@page{size:${w}px ${h}px;margin:0}body{margin:0;font-family:"Segoe UI","Cairo",Tahoma,sans-serif;background:#000}.slide{width:${w}px;height:${h}px;page-break-after:always;background:${t.bg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between}.hdr{display:flex;justify-content:space-between;font-size:28px;opacity:.85}.ttl{font-size:54px;color:${t.accent};margin:0 0 32px;line-height:1.35}.bdy{font-size:35px;line-height:1.7}.ftr{font-size:26px;opacity:.8;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between}</style></head><body>${slides.map((sl,i)=>{const ls=sl.split("\n");const isCover=slides.length>1&&i===0;return`<div class="slide"><div class="hdr"><span>${escapeHtml(ownerHandle)}</span><strong style="color:${t.accent}">${i+1} / ${slides.length}</strong></div><div style="${isCover?"text-align:center;margin:auto 0;":""}"><h1 class="ttl" style="${isCover?"font-size:66px;":""}">${escapeHtml((ls[0]||"").replace(/^#+\s*/,""))}</h1><div class="bdy">${formatSlideBodyHtml(ls.slice(1).join("\n"),t,"lg")}</div></div><div class="ftr"><span>${escapeHtml(ownerName)} • ${escapeHtml(brandTag)}</span><span>LinkedIn Carousel</span></div></div>`}).join("")}<script>setTimeout(()=>window.print(),300)<\/script></body></html>`);
       win.document.close();
     };
 

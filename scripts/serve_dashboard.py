@@ -1466,6 +1466,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "message": "تم إنشاء المخطط وإضافته لمختبر المشاريع بنجاح!", "data": data})
                 return
 
+            # --- AI Carousel & Infographic Generator ---
+            if req_path == "/api/carousel/generate":
+                mode = (_clean_str(payload, "mode", "carousel") or "carousel").lower()
+                topic = _clean_str(payload, "topic")
+                context = _clean_str(payload, "context")
+                if not topic and not context:
+                    raise ValueError("يرجى كتابة موضوع أو اختيار محتوى لتوليد الشرائح.")
+                if mode == "infographic":
+                    prompt = (
+                        "صمّم محتوى **انفوجرافيك شامل في شريحة واحدة** جاهز للنشر على LinkedIn بالعامية المصرية المهنية مع الحفاظ على المصطلحات الإنجليزية التقنية.\n"
+                        "ممنوع أي مقدمة مثل 'بالتأكيد'. أخرج النص الجاهز للشريحة فقط بالتنسيق التالي:\n"
+                        "السطر الأول: عنوان رئيسي جذاب وقصير (أقل من 8 كلمات)\n"
+                        "السطر الثاني: سطر فرعي يلخص المشكلة أو الرقم الأهم\n"
+                        "ثم 4 إلى 5 نقاط مرقّمة قصيرة ومكثفة (`- **العنوان:** شرح في سطر واحد`)\n"
+                        "وآخر سطر: `> الخلاصة: ...` (جملة تنفيذية قوية).\n\n"
+                        f"الموضوع: {topic}\n{context[:1400]}"
+                    )
+                else:
+                    prompt = (
+                        "صمّم **LinkedIn Carousel من 5 إلى 6 شرائح** بالعامية المصرية المهنية الذكية مع الحفاظ على المصطلحات الإنجليزية التقنية (`FHIR`, `AI Agents`, `RAG`, `Guardrails`, إلخ).\n"
+                        "قواعد صارمة:\n"
+                        "- افصل بين كل شريحة والتانية بـ `---` في سطر مستقل تماماً.\n"
+                        "- الشريحة 1 (Cover): سطر أول عنوان خطّاف قصير + سطرين يشرحوا ليه القارئ يكمل تقليب.\n"
+                        "- الشرائح 2 إلى 5: كل شريحة فيها عنوان واضح في السطر الأول + 2 إلى 3 نقاط قصيرة (`- ...`) أو جملة `> نصيحة: ...`.\n"
+                        "- الشريحة الأخيرة (CTA): خلاصة مركزة في 3 أسطر + سؤال واضح للنقاش.\n"
+                        "- ممنوع مقدمات AI المعلّبة أو كلام قبل الشريحة الأولى.\n\n"
+                        f"الموضوع: {topic}\n{context[:1400]}"
+                    )
+                slides_text = call_llm(prompt)
+                slides_text = re.sub(r"^(بالتأكيد[^\n]*\n+|طبعاً[^\n]*\n+|إليك[^\n]*\n+)+", "", slides_text.strip()).strip()
+                # Strip accidental markdown code fences if model wrapped output
+                slides_text = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", slides_text).strip()
+                self.send_json({"ok": True, "slides_text": slides_text})
+                return
+
             # --- Proposals ---
             if req_path == "/api/proposals/action":
                 with STATE_LOCK:
