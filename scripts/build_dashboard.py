@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -20,8 +21,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import academic_tools  # noqa: E402
 from academic_tools import PAPERS_DIR, extract_atomic_items  # noqa: E402
-from ai_and_notify import load_public_settings  # noqa: E402
+from ai_and_notify import atomic_write_text, load_public_settings  # noqa: E402
 from style_memory import get_style_memory_summary  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,44 +40,325 @@ WORKSPACE_SKILLS_DIR = ROOT / ".agents" / "skills"
 DISABLED_SKILLS_DIR = ROOT / "state" / "disabled-skills"
 TRASH_SKILLS_DIR = ROOT / "state" / "trash-skills"
 
+_DEFAULT_ROOT = ROOT
+_DEFAULT_CONFIG_PATH = CONFIG_PATH
+_DEFAULT_LINKEDIN_CONFIG_PATH = LINKEDIN_CONFIG_PATH
+_DEFAULT_SEEN_URLS_PATH = SEEN_URLS_PATH
+_DEFAULT_ITEMS_STATE_PATH = ITEMS_STATE_PATH
+_DEFAULT_GROWTH_METRICS_PATH = GROWTH_METRICS_PATH
+_DEFAULT_SKILL_USAGE_PATH = SKILL_USAGE_PATH
+_DEFAULT_DASHBOARD_DIR = DASHBOARD_DIR
+_DEFAULT_DASHBOARD_HTML = DASHBOARD_HTML
+_DEFAULT_WORKSPACE_SKILLS_DIR = WORKSPACE_SKILLS_DIR
+_DEFAULT_DISABLED_SKILLS_DIR = DISABLED_SKILLS_DIR
+_DEFAULT_TRASH_SKILLS_DIR = TRASH_SKILLS_DIR
+_DEFAULT_PAPERS_DIR = PAPERS_DIR
+
+
+def _path_for(current: Path, default: Path, rel: str) -> Path:
+    if current != default:
+        return current
+    if ROOT != _DEFAULT_ROOT:
+        return ROOT / rel
+    return current
+
+
+def _split_inline_list(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_dq = False
+    in_sq = False
+    escaped = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if in_dq:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < len(inner) and inner[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+        elif ch == "'":
+            in_sq = True
+            buf.append(ch)
+        elif ch == ",":
+            part = "".join(buf).strip()
+            if part:
+                items.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_yaml_scalar(val: str) -> Any:
+    s = val.strip()
+    if not s:
+        return ""
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, str):
+                return parsed
+        except Exception:
+            pass
+        inner = s[1:-1]
+        esc_map = {'"': '"', "n": "\n", "r": "\r", "t": "\t", "\\": "\\"}
+        return re.sub(r'\\(["nrt\\])', lambda m: esc_map[m.group(1)], inner)
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return parsed
+        except Exception:
+            pass
+        return [_parse_yaml_scalar(part) for part in _split_inline_list(s[1:-1])]
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "~"):
+        return None
+    if re.fullmatch(r"-?(?:0|[1-9]\d*)", s):
+        return int(s)
+    if re.fullmatch(r"-?(?:0|[1-9]\d*)\.\d+", s):
+        return float(s)
+    return s
+
+
+def _fold_block_scalar(block_lines: list[str], style: str, mod: str) -> str:
+    chomp = "-" if "-" in mod else ("+" if "+" in mod else "")
+    digits = "".join(ch for ch in mod if ch.isdigit())
+    explicit_indent = int(digits) if digits else 0
+
+    base_indent: int | None = explicit_indent if explicit_indent > 0 else None
+    if base_indent is None:
+        for ln in block_lines:
+            if ln.strip():
+                base_indent = len(ln) - len(ln.lstrip(" "))
+                break
+    if base_indent is None:
+        base_indent = 0
+
+    stripped_lines: list[str] = []
+    for ln in block_lines:
+        if not ln.strip():
+            stripped_lines.append("")
+        elif len(ln) >= base_indent and ln[:base_indent] == " " * base_indent:
+            stripped_lines.append(ln[base_indent:])
+        else:
+            stripped_lines.append(ln.lstrip(" "))
+
+    trailing_empty = 0
+    while stripped_lines and stripped_lines[-1] == "":
+        stripped_lines.pop()
+        trailing_empty += 1
+
+    if not stripped_lines:
+        return "\n" * trailing_empty if chomp == "+" and trailing_empty else ""
+
+    if style == "|":
+        out = "\n".join(stripped_lines)
+    else:
+        # Folded block scalar (>): join consecutive non-blank, unindented lines with spaces
+        paragraphs: list[str] = []
+        para_buf: list[str] = []
+        for ln in stripped_lines:
+            if ln == "":
+                if para_buf:
+                    paragraphs.append(" ".join(para_buf))
+                    para_buf = []
+                paragraphs.append("")
+            elif ln.startswith(" "):
+                if para_buf:
+                    paragraphs.append(" ".join(para_buf))
+                    para_buf = []
+                paragraphs.append(ln)
+            else:
+                para_buf.append(ln.strip())
+        if para_buf:
+            paragraphs.append(" ".join(para_buf))
+
+        # Collapse blank markers cleanly into newline breaks
+        out_parts: list[str] = []
+        for idx, p in enumerate(paragraphs):
+            if p == "":
+                out_parts.append("\n")
+            else:
+                if out_parts and out_parts[-1] != "\n":
+                    out_parts.append("\n")
+                out_parts.append(p)
+        out = "".join(out_parts)
+
+    if chomp == "-":
+        return out
+    if chomp == "+":
+        return out + "\n" * (trailing_empty + 1)
+    return out + "\n"
+
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    """Parse simple YAML-like frontmatter delimited by --- at top of file."""
+    """Parse YAML-subset frontmatter delimited by --- at top of file."""
     meta: dict[str, Any] = {}
-    body = text
-    match = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?(.*)$", text, re.DOTALL)
-    if not match:
-        return meta, body
+    if not isinstance(text, str) or not text:
+        return meta, "" if text is None else text
 
-    raw_meta, body = match.group(1), match.group(2)
-    for line in raw_meta.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or ":" not in line:
+    m_empty = re.match(r"^(?:\ufeff)?---[ \t]*\r?\n---[ \t]*(?:\r?\n(.*))?$", text, re.DOTALL)
+    if m_empty:
+        return meta, (m_empty.group(1) or "").strip("\r\n")
+
+    match = re.match(r"^(?:\ufeff)?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n(.*))?$", text, re.DOTALL)
+    if not match:
+        return meta, text
+
+    raw_meta = match.group(1).replace("\r\n", "\n")
+    body = (match.group(2) or "").strip("\r\n")
+    lines = raw_meta.split("\n")
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
             continue
-        key, val = line.split(":", 1)
+        if line[0].isspace() or ":" not in line:
+            i += 1
+            continue
+
+        key, raw_val = line.split(":", 1)
         key = key.strip()
-        val = val.strip()
-        if val.startswith("[") and val.endswith("]"):
-            items = [i.strip().strip('"').strip("'") for i in val[1:-1].split(",") if i.strip()]
-            meta[key] = items
-        else:
-            meta[key] = val.strip('"').strip("'")
+        val = raw_val.strip()
+        i += 1
+
+        if not key:
+            continue
+
+        m_block = re.match(r"^([|>])([+-]?\d*|\d*[+-]?)(?:\s+#.*)?$", val)
+        if m_block:
+            block_lines: list[str] = []
+            while i < len(lines) and (lines[i].strip() == "" or lines[i][0] in (" ", "\t")):
+                block_lines.append(lines[i])
+                i += 1
+            meta[key] = _fold_block_scalar(block_lines, m_block.group(1), m_block.group(2))
+            continue
+
+        if val == "":
+            seq_lines: list[str] = []
+            while i < len(lines) and (
+                lines[i].strip() == ""
+                or lines[i][0] in (" ", "\t")
+                or re.match(r"^\s*-\s+", lines[i])
+            ):
+                seq_lines.append(lines[i])
+                i += 1
+            non_empty = [ln for ln in seq_lines if ln.strip()]
+            if non_empty and all(re.match(r"^\s*-\s+(.*)$", ln) for ln in non_empty):
+                meta[key] = [
+                    _parse_yaml_scalar(re.match(r"^\s*-\s+(.*)$", ln).group(1))  # type: ignore[union-attr]
+                    for ln in non_empty
+                ]
+            elif non_empty:
+                joined = " ".join(ln.strip() for ln in non_empty)
+                meta[key] = _parse_yaml_scalar(joined)
+            else:
+                meta[key] = ""
+            continue
+
+        # Multi-line unquoted scalar continuation
+        if val[0] not in ('"', "'", "[", "{"):
+            cont_parts = [val]
+            while i < len(lines) and lines[i].strip() and lines[i][0] in (" ", "\t"):
+                if re.match(r"^\s*-\s+", lines[i]):
+                    break
+                cont_parts.append(lines[i].strip())
+                i += 1
+            val = " ".join(cont_parts)
+
+        meta[key] = _parse_yaml_scalar(val)
+
     return meta, body
 
 
+def _format_yaml_scalar(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if v is None:
+        return '""'
+    s = str(v)
+    needs_quote = (
+        s == ""
+        or s != s.strip()
+        or any(ch in s for ch in ('\r', '\n', '\t', '"', "'", ":", "#", "[", "]", "{", "}", ",", "\\"))
+        or s[0] in ("-", ">", "|", "&", "*", "!", "%", "@", "`", "?")
+        or s.lower() in ("true", "false", "yes", "no", "on", "off", "null", "~")
+        or bool(re.fullmatch(r"-?\d+(?:\.\d+)?", s))
+    )
+    if needs_quote:
+        return json.dumps(s, ensure_ascii=False)
+    return s
+
+
 def serialize_markdown(meta: dict[str, Any], body: str) -> str:
-    """Serialize frontmatter dict and body back into a clean Markdown document."""
+    """Serialize frontmatter dict and body back into a safe Markdown document."""
     lines = ["---"]
     for k, v in meta.items():
+        key_str = str(k)
+        if (
+            not key_str
+            or key_str != key_str.strip()
+            or any(ch in key_str for ch in "\r\n:")
+            or key_str.startswith(("-", "#", "---"))
+        ):
+            raise ValueError(f"Unsafe frontmatter key: {key_str!r}")
         if isinstance(v, list):
-            lines.append(f"{k}: [{', '.join(str(x) for x in v)}]")
+            if any(isinstance(x, (dict, list)) for x in v):
+                lines.append(f"{key_str}: {json.dumps(v, ensure_ascii=False)}")
+            else:
+                lines.append(f"{key_str}: [{', '.join(_format_yaml_scalar(x) for x in v)}]")
+        elif isinstance(v, dict):
+            lines.append(f"{key_str}: {json.dumps(v, ensure_ascii=False)}")
         else:
-            lines.append(f"{k}: {v}")
+            lines.append(f"{key_str}: {_format_yaml_scalar(v)}")
     lines.append("---")
-    lines.append("")
-    lines.append(body.strip())
+    clean_body = str(body or "").replace("\r\n", "\n").strip()
+    if clean_body:
+        lines.append("")
+        lines.append(clean_body)
     lines.append("")
     return "\n".join(lines)
+
+
+def _meta_str(meta: dict[str, Any], key: str, default: str = "") -> str:
+    val = meta.get(key)
+    if val is None:
+        return default
+    return str(val)
 
 
 def load_markdown_folder(folder: Path, default_domain: str = "") -> list[dict[str, Any]]:
@@ -83,21 +366,63 @@ def load_markdown_folder(folder: Path, default_domain: str = "") -> list[dict[st
     if not folder.exists():
         return items
 
-    for path in sorted(folder.rglob("*.md"), reverse=True):
+    default_status = "open" if folder.name.lower() == "inbox" else "pending"
+    try:
+        candidates = sorted(folder.rglob("*.md"), reverse=True)
+    except OSError:
+        return items
+
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
         if path.name.lower() == "readme.md":
             continue
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
         meta, body = parse_frontmatter(text)
-        rel_path = path.relative_to(ROOT).as_posix()
+        try:
+            rel_path = path.relative_to(ROOT).as_posix()
+        except ValueError:
+            rel_path = path.relative_to(folder).as_posix()
 
-        domain = meta.get("domain", default_domain)
+        domain = _meta_str(meta, "domain", default_domain).strip()
         if not domain and len(path.relative_to(folder).parts) > 1:
             domain = path.relative_to(folder).parts[0]
 
-        title = meta.get("title", "")
+        title = _meta_str(meta, "title", "").strip()
         if not title:
             heading = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
             title = heading.group(1).strip() if heading else path.stem
+
+        m_date = re.match(r"^(\d{4}-\d{2}-\d{2})(?:$|[-_])", path.stem)
+        date_val = _meta_str(meta, "date", "").strip() or (m_date.group(1) if m_date else "")
+
+        raw_domains = meta.get("domains")
+        if isinstance(raw_domains, list):
+            domains_list = [str(d).strip() for d in raw_domains if d is not None and str(d).strip()]
+        elif isinstance(raw_domains, str) and raw_domains.strip():
+            domains_list = [raw_domains.strip()]
+        else:
+            domains_list = [domain] if domain else []
+
+        raw_tags = meta.get("tags")
+        if isinstance(raw_tags, list):
+            tags_list = [str(t).strip() for t in raw_tags if t is not None and str(t).strip()]
+        elif isinstance(raw_tags, str) and raw_tags.strip():
+            tags_list = [raw_tags.strip()]
+        else:
+            tags_list = []
+
+        sec_raw = meta.get("security_checked")
+        sec_checked = (
+            sec_raw if isinstance(sec_raw, bool)
+            else str(sec_raw if sec_raw is not None else "false").strip().lower() == "true"
+        )
 
         items.append(
             {
@@ -105,22 +430,22 @@ def load_markdown_folder(folder: Path, default_domain: str = "") -> list[dict[st
                 "path": rel_path,
                 "filename": path.name,
                 "title": title,
-                "date": meta.get("date", path.stem if re.match(r"\d{4}-\d{2}-\d{2}", path.stem) else ""),
-                "week": meta.get("week", ""),
+                "date": date_val,
+                "week": _meta_str(meta, "week", ""),
                 "domain": domain,
-                "domains": meta.get("domains", [domain] if domain else []),
-                "platform": str(meta.get("platform", "x")).lower(),
-                "status": meta.get("status", "pending"),
-                "sender": meta.get("sender", ""),
-                "priority": meta.get("priority", "medium"),
-                "type": meta.get("type", ""),
-                "context": str(meta.get("context", "")).strip(),
-                "action_type": str(meta.get("action_type", "playbook")).strip(),
-                "proposal_type": meta.get("proposal_type", "new_skill"),
-                "skill_name": meta.get("skill_name", ""),
-                "security_checked": str(meta.get("security_checked", "true")).lower() == "true",
-                "source": meta.get("source", ""),
-                "tags": meta.get("tags", []),
+                "domains": domains_list,
+                "platform": (_meta_str(meta, "platform", "x") or "x").lower(),
+                "status": _meta_str(meta, "status", default_status) or default_status,
+                "sender": _meta_str(meta, "sender", ""),
+                "priority": _meta_str(meta, "priority", "medium") or "medium",
+                "type": _meta_str(meta, "type", ""),
+                "context": _meta_str(meta, "context", "").strip(),
+                "action_type": (_meta_str(meta, "action_type", "playbook") or "playbook").strip(),
+                "proposal_type": _meta_str(meta, "proposal_type", "new_skill") or "new_skill",
+                "skill_name": _meta_str(meta, "skill_name", ""),
+                "security_checked": sec_checked,
+                "source": _meta_str(meta, "source", ""),
+                "tags": tags_list,
                 "meta": meta,
                 "body": body.strip(),
             }
@@ -129,63 +454,121 @@ def load_markdown_folder(folder: Path, default_domain: str = "") -> list[dict[st
 
 
 def load_accounts() -> dict[str, Any]:
-    if not CONFIG_PATH.exists():
-        return {"owner_handle": "", "muted_accounts": [], "domains": {}}
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    default_cfg: dict[str, Any] = {"owner_handle": "", "muted_accounts": [], "domains": {}}
+    cfg_path = _path_for(CONFIG_PATH, _DEFAULT_CONFIG_PATH, "config/accounts.json")
+    if not cfg_path.exists():
+        return default_cfg
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return default_cfg
+    if not isinstance(loaded, dict):
+        return default_cfg
+    if not isinstance(loaded.get("muted_accounts"), list):
+        loaded["muted_accounts"] = []
+    if not isinstance(loaded.get("domains"), dict):
+        loaded["domains"] = {}
+    return loaded
 
 
 def load_linkedin_config() -> dict[str, Any]:
-    if not LINKEDIN_CONFIG_PATH.exists():
-        return {"owner_name": "", "owner_profile_url": "", "domains": {}}
-    return json.loads(LINKEDIN_CONFIG_PATH.read_text(encoding="utf-8"))
+    default_cfg: dict[str, Any] = {"owner_name": "", "owner_profile_url": "", "domains": {}}
+    li_path = _path_for(LINKEDIN_CONFIG_PATH, _DEFAULT_LINKEDIN_CONFIG_PATH, "config/linkedin.json")
+    if not li_path.exists():
+        return default_cfg
+    try:
+        loaded = json.loads(li_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return default_cfg
+    if not isinstance(loaded, dict):
+        return default_cfg
+    if not isinstance(loaded.get("domains"), dict):
+        loaded["domains"] = {}
+    return loaded
 
 
 def load_seen_urls_count() -> int:
-    if not SEEN_URLS_PATH.exists():
+    seen_path = _path_for(SEEN_URLS_PATH, _DEFAULT_SEEN_URLS_PATH, "state/seen_urls.json")
+    if not seen_path.exists():
         return 0
     try:
-        return len(json.loads(SEEN_URLS_PATH.read_text(encoding="utf-8")).get("urls", []))
-    except Exception:
-        return 0
+        loaded = json.loads(seen_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("urls"), list):
+            return len(loaded["urls"])
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return 0
 
 
 def load_items_state() -> dict[str, Any]:
-    if not ITEMS_STATE_PATH.exists():
+    items_path = _path_for(ITEMS_STATE_PATH, _DEFAULT_ITEMS_STATE_PATH, "state/items_state.json")
+    if not items_path.exists():
         return {}
     try:
-        return json.loads(ITEMS_STATE_PATH.read_text(encoding="utf-8"))
-    except Exception:
+        loaded = json.loads(items_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
 
 def load_growth_metrics() -> dict[str, Any]:
-    if not GROWTH_METRICS_PATH.exists():
-        return {"snapshots": [], "posts": []}
+    default_gm: dict[str, Any] = {"snapshots": [], "posts": []}
+    gm_path = _path_for(GROWTH_METRICS_PATH, _DEFAULT_GROWTH_METRICS_PATH, "state/growth_metrics.json")
+    if not gm_path.exists():
+        return default_gm
     try:
-        return json.loads(GROWTH_METRICS_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {"snapshots": [], "posts": []}
+        loaded = json.loads(gm_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return default_gm
+        if not isinstance(loaded.get("snapshots"), list):
+            loaded["snapshots"] = []
+        if not isinstance(loaded.get("posts"), list):
+            loaded["posts"] = []
+        return loaded
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return default_gm
 
 
 def load_downloaded_papers() -> list[dict[str, Any]]:
-    if not PAPERS_DIR.exists():
+    if PAPERS_DIR != _DEFAULT_PAPERS_DIR:
+        papers_dir = PAPERS_DIR
+    elif academic_tools.PAPERS_DIR != _DEFAULT_PAPERS_DIR:
+        papers_dir = academic_tools.PAPERS_DIR
+    elif ROOT != _DEFAULT_ROOT:
+        papers_dir = ROOT / "papers"
+    else:
+        papers_dir = PAPERS_DIR
+    if not papers_dir.is_dir():
         return []
     out = []
-    for p in sorted(PAPERS_DIR.glob("*.pdf"), reverse=True):
-        out.append({"filename": p.name, "size_kb": round(p.stat().st_size / 1024, 1), "path": str(p)})
+    try:
+        pdf_paths = sorted(papers_dir.glob("*.pdf"), reverse=True)
+    except OSError:
+        return []
+    for p in pdf_paths:
+        try:
+            if not p.is_file():
+                continue
+            size_kb = round(p.stat().st_size / 1024, 1)
+        except OSError:
+            continue
+        out.append({"filename": p.name, "size_kb": size_kb, "path": str(p)})
     return out
 
 
 def _read_skill_dir(skill_dir: Path, scope: str, state: str) -> dict[str, Any] | None:
     skill_md = skill_dir / "SKILL.md"
-    if not skill_md.exists():
+    if not skill_md.is_file():
         return None
-    raw = skill_md.read_text(encoding="utf-8")
+    try:
+        raw = skill_md.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
     meta, body = parse_frontmatter(raw)
     return {
         "name": skill_dir.name,
-        "display_name": str(meta.get("name", skill_dir.name)),
-        "description": str(meta.get("description", "")).strip(),
+        "display_name": _meta_str(meta, "name", skill_dir.name) or skill_dir.name,
+        "description": _meta_str(meta, "description", "").strip(),
         "scope": scope,
         "state": state,
         "path": str(skill_md),
@@ -196,19 +579,30 @@ def _read_skill_dir(skill_dir: Path, scope: str, state: str) -> dict[str, Any] |
 
 def load_installed_skills() -> list[dict[str, Any]]:
     skills: list[dict[str, Any]] = []
+    ws_skills = _path_for(WORKSPACE_SKILLS_DIR, _DEFAULT_WORKSPACE_SKILLS_DIR, ".agents/skills")
+    dis_skills = _path_for(DISABLED_SKILLS_DIR, _DEFAULT_DISABLED_SKILLS_DIR, "state/disabled-skills")
+    trash_skills = _path_for(TRASH_SKILLS_DIR, _DEFAULT_TRASH_SKILLS_DIR, "state/trash-skills")
     sources = [
         (GLOBAL_SKILLS_DIR, "global", "active"),
-        (WORKSPACE_SKILLS_DIR, "workspace", "active"),
-        (DISABLED_SKILLS_DIR / "global", "global", "disabled"),
-        (DISABLED_SKILLS_DIR / "workspace", "workspace", "disabled"),
-        (TRASH_SKILLS_DIR / "global", "global", "trashed"),
-        (TRASH_SKILLS_DIR / "workspace", "workspace", "trashed"),
+        (ws_skills, "workspace", "active"),
+        (dis_skills / "global", "global", "disabled"),
+        (dis_skills / "workspace", "workspace", "disabled"),
+        (trash_skills / "global", "global", "trashed"),
+        (trash_skills / "workspace", "workspace", "trashed"),
     ]
     for base_dir, scope, state in sources:
-        if not base_dir.exists():
+        if not base_dir.is_dir():
             continue
-        for entry in sorted(base_dir.iterdir()):
-            if entry.is_dir():
+        try:
+            entries = sorted(base_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
                 item = _read_skill_dir(entry, scope, state)
                 if item:
                     skills.append(item)
@@ -216,11 +610,26 @@ def load_installed_skills() -> list[dict[str, Any]]:
 
 
 def ensure_initialized() -> None:
-    """First-run bootstrap for new GitHub users: copy *.example.* configs if missing."""
-    import shutil
+    """Idempotent first-run bootstrap creating runtime folders and default config files."""
+    for subdir in (
+        ROOT / "config",
+        ROOT / "state",
+        ROOT / "digests",
+        ROOT / "weekly",
+        ROOT / "playbooks",
+        ROOT / "papers",
+        ROOT / "inbox",
+        ROOT / "drafts",
+        ROOT / "knowledge",
+        ROOT / "knowledge" / "ai-agents",
+        ROOT / "knowledge" / "research-nursing",
+        ROOT / "knowledge" / "automation",
+        ROOT / "skill-proposals",
+        _path_for(DASHBOARD_DIR, _DEFAULT_DASHBOARD_DIR, "dashboard"),
+    ):
+        subdir.mkdir(parents=True, exist_ok=True)
 
     cfg_dir = ROOT / "config"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
     for src_name, dst_name in [
         ("accounts.example.json", "accounts.json"),
         ("linkedin.example.json", "linkedin.json"),
@@ -231,6 +640,45 @@ def ensure_initialized() -> None:
         dst = cfg_dir / dst_name
         if src.exists() and not dst.exists():
             shutil.copy2(src, dst)
+
+    default_json_configs: list[tuple[Path, dict[str, Any]]] = [
+        (
+            _path_for(CONFIG_PATH, _DEFAULT_CONFIG_PATH, "config/accounts.json"),
+            {"owner_handle": "", "muted_accounts": [], "domains": {}},
+        ),
+        (
+            _path_for(LINKEDIN_CONFIG_PATH, _DEFAULT_LINKEDIN_CONFIG_PATH, "config/linkedin.json"),
+            {"owner_name": "", "owner_profile_url": "", "domains": {}},
+        ),
+        (
+            cfg_dir / "sources.json",
+            {"rss_feeds": [], "arxiv_queries": [], "pubmed_queries": [], "github_queries": []},
+        ),
+    ]
+    for cfg_file, default_data in default_json_configs:
+        if not cfg_file.exists():
+            atomic_write_text(cfg_file, json.dumps(default_data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _filter_muted_atomic_items(
+    items: list[dict[str, Any]], muted_accounts: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    handles: list[str] = []
+    for m in (muted_accounts or []):
+        if isinstance(m, dict):
+            h = str(m.get("handle") or "").strip().lstrip("@").lower()
+            if h:
+                handles.append(h)
+    if not handles:
+        return items
+    patterns = [re.compile(rf"(?:^|[^a-z0-9_])(?:@|/(?:in/)?){re.escape(h)}(?:$|[^a-z0-9_])", re.IGNORECASE) for h in handles]
+    out: list[dict[str, Any]] = []
+    for it in items:
+        hay = f"{it.get('title', '')}\n{it.get('url', '')}\n{it.get('summary_md', '')}"
+        if any(p.search(hay) for p in patterns):
+            continue
+        out.append(it)
+    return out
 
 
 def collect_data() -> dict[str, Any]:
@@ -246,25 +694,33 @@ def collect_data() -> dict[str, Any]:
     inbox = load_markdown_folder(ROOT / "inbox")
     installed_skills = load_installed_skills()
     items_state = load_items_state()
-    atomic_items = extract_atomic_items(digests, items_state)
+    atomic_items = _filter_muted_atomic_items(
+        extract_atomic_items(digests, items_state),
+        accounts_cfg.get("muted_accounts", []),
+    )
     growth_metrics = load_growth_metrics()
     papers = load_downloaded_papers()
     public_settings = load_public_settings()
     style_memory = get_style_memory_summary()
-    skill_usage = {"skills": {}, "mcp": {}}
-    if SKILL_USAGE_PATH.exists():
+    skill_usage: dict[str, dict[str, Any]] = {"skills": {}, "mcp": {}}
+    usage_path = _path_for(SKILL_USAGE_PATH, _DEFAULT_SKILL_USAGE_PATH, "state/skill_usage.json")
+    if usage_path.exists():
         try:
-            loaded_u = json.loads(SKILL_USAGE_PATH.read_text(encoding="utf-8"))
+            loaded_u = json.loads(usage_path.read_text(encoding="utf-8"))
             if isinstance(loaded_u, dict):
                 skill_usage["skills"] = loaded_u.get("skills", {}) if isinstance(loaded_u.get("skills"), dict) else {}
                 skill_usage["mcp"] = loaded_u.get("mcp", {}) if isinstance(loaded_u.get("mcp"), dict) else {}
-        except Exception:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
     total_accounts = sum(
-        len(d.get("accounts", [])) for d in accounts_cfg.get("domains", {}).values()
+        len(d.get("accounts", []))
+        for d in accounts_cfg.get("domains", {}).values()
+        if isinstance(d, dict) and isinstance(d.get("accounts"), list)
     ) + sum(
-        len(d.get("accounts", [])) for d in linkedin_cfg.get("domains", {}).values()
+        len(d.get("accounts", []))
+        for d in linkedin_cfg.get("domains", {}).values()
+        if isinstance(d, dict) and isinstance(d.get("accounts"), list)
     )
 
     return {
@@ -1477,10 +1933,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function renderInbox() {
+      const topBar = IS_LIVE ? `
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px;">
+          <span style="font-size:0.84rem;color:var(--muted);">يسحب أحدث رسائل Gmail مباشرة عبر IMAP (باستخدام Gmail و App Password من الإعدادات).</span>
+          <button class="btn btn-sm btn-success" onclick="syncImapNow()">📧 سحب أحدث الإيميلات الآن (Gmail IMAP)</button>
+        </div>
+      ` : "";
       const items = filterItems(DATA.inbox || []);
-      if (!items.length) return `<div class="empty">لا توجد تنبيهات رسائل حالياً.</div>`;
+      if (!items.length) return topBar + `<div class="empty">لا توجد تنبيهات رسائل حالياً.</div>`;
 
-      return `<div class="cards">${items.map(it => {
+      return topBar + `<div class="cards">${items.map(it => {
         const prioBadge = it.priority === "high"
           ? `<span class="badge discarded">🔥 أولوية عالية</span>`
           : `<span class="badge">متوسطة</span>`;
@@ -1695,7 +2157,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       return mcpTester + `<div class="cards">${items.map(it => {
         const pType = pLabels[it.proposal_type] || "مهارة جديدة";
-        const secBadge = it.security_checked ? `<span class="badge approved">🛡️ مفحوص أمنياً</span>` : "";
+        const secBadge = it.security_checked
+          ? `<span class="badge approved">🛡️ مفحوص أمنياً</span>`
+          : `<span class="badge pending">⚠️ لم يُفحص أمنياً</span>`;
         const liveBtns = IS_LIVE && it.status !== "approved"
           ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${escapeHtml(it.path)}', 'approve')">⚡ اعتماد وتثبيت عالمياً</button>
              <button class="btn btn-sm btn-danger" onclick="handleProposal('${escapeHtml(it.path)}', 'reject')">❌ رفض</button>`
@@ -1749,6 +2213,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </form>
         </div>
+        <details class="card" style="padding:12px 14px;margin-bottom:14px;border-inline-start:4px solid #38bdf8;">
+          <summary style="cursor:pointer;font-weight:700;font-size:0.88rem;">🌐 سحب من X (تويتر) و LinkedIn و Gmail مباشرة (بدون Antigravity)</summary>
+          <div style="margin-top:12px;display:grid;gap:12px;">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <a class="btn btn-sm btn-primary" href="${escapeHtml(getClipperBookmarkletHref())}" onclick="event.preventDefault();showToast('اسحب الزر ده بالماوس لـ شريط المفضلة (Bookmarks Bar)، واضغط عليه وأنت فاتح X أو LinkedIn!');" title="اسحب الزر لشريط المفضلة في المتصفح">📌 X / LinkedIn Clipper (اسحبه لشريط المفضلة)</a>
+              <button type="button" class="btn btn-sm btn-success" onclick="syncImapNow()">📧 سحب الإيميلات الآن (Gmail IMAP)</button>
+              <span style="font-size:0.78rem;color:var(--muted);">افتح X أو LinkedIn في متصفحك، واضغط على زر الـ Clipper من شريط المفضلة ليبعت البوستات فوراً هنا ويولّد لك بطاقات ومسودات ردود!</span>
+            </div>
+            <form onsubmit="submitManualSocialImport(event)" style="display:grid;gap:8px;border-top:1px solid var(--border);padding-top:10px;">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <span style="font-size:0.8rem;font-weight:700;">أو الصق منشورات نسختها يدوياً:</span>
+                <select id="imp-plat" class="input" style="width:auto;">
+                  <option value="x">𝕏 X (Twitter)</option>
+                  <option value="linkedin">in LinkedIn</option>
+                </select>
+              </div>
+              <textarea id="imp-raw" style="min-height:76px;" placeholder="الصق هنا تغريدات أو منشورات من X أو LinkedIn (افصل بين كل منشور والتاني بـ --- لو أكتر من منشور)..." required></textarea>
+              <div><button type="submit" class="btn btn-sm btn-primary">🪄 استيراد وتحويل لبطاقات ومسودات</button></div>
+            </form>
+          </div>
+        </details>
       ` : "";
 
       const summaryPanel = quickUrlSummary ? `
@@ -1925,7 +2410,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }).join("")}</div>`;
     }
 
-    function renderCarouselStudio() {
+    function buildCarouselGridHtml() {
       const themes = {
         indigo: { bg: "linear-gradient(135deg,#0f172a 0%,#1e1b4b 100%)", text: "#f8fafc", accent: "#818cf8", border: "#312e81" },
         emerald: { bg: "linear-gradient(135deg,#06241f 0%,#064e3b 100%)", text: "#ecfdf5", accent: "#34d399", border: "#065f46" },
@@ -1933,11 +2418,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
       const t = themes[carouselTheme] || themes.indigo;
       const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
+      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
+      const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      return slides.map((sl, i) => {
+        const lines = sl.split("\n");
+        const heading = lines[0] || "";
+        const rest = lines.slice(1).join("\n");
+        return `
+          <div style="aspect-ratio:1/1;background:${t.bg};color:${t.text};border:1px solid ${t.border};border-radius:14px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
+            <div style="display:flex;justify-content:space-between;font-size:0.75rem;opacity:0.8;">
+              <span>${escapeHtml(ownerHandle)}</span>
+              <span style="color:${t.accent};font-weight:700;">${i + 1} / ${slides.length}</span>
+            </div>
+            <div>
+              <h3 style="margin:0 0 10px;font-size:1.15rem;color:${t.accent};line-height:1.4;">${escapeHtml(heading)}</h3>
+              <div style="font-size:0.9rem;line-height:1.65;white-space:pre-line;">${escapeHtml(rest)}</div>
+            </div>
+            <div style="font-size:0.74rem;opacity:0.75;border-top:1px solid ${t.border};padding-top:8px;">${escapeHtml(brandTag)}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderCarouselStudio() {
+      const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
       const draftOptions = (DATA.drafts || []).map((d, i) => `<option value="d:${i}">${escapeHtml(d.title)}</option>`).join("");
       const pbOptions = (DATA.playbooks || []).map((p, i) => `<option value="p:${i}">[Playbook] ${escapeHtml(p.title)}</option>`).join("");
 
-      const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
-      const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
       return `
         <div class="card" style="margin-bottom:16px;">
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px;">
@@ -1950,30 +2457,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <button class="btn btn-sm ${carouselTheme==="emerald"?"btn-primary":""}" onclick="carouselTheme='emerald';render();">🏥 Clinical Emerald</button>
               <button class="btn btn-sm ${carouselTheme==="light"?"btn-primary":""}" onclick="carouselTheme='light';render();">📄 Clean Light</button>
             </div>
-            <button class="btn btn-primary" onclick="exportCarouselPdf()">🖨️ تصدير PDF جاهز لـ LinkedIn (${slides.length} شرائح)</button>
+            <button id="export-carousel-btn" class="btn btn-primary" onclick="exportCarouselPdf()">🖨️ تصدير PDF جاهز لـ LinkedIn (${slides.length} شرائح)</button>
           </div>
           <label style="font-size:0.8rem;color:var(--muted);display:block;margin-bottom:4px;">اكتب محتوى الشرائح وافصل بين كل شريحة والتانية بـ <code>---</code> في سطر مستقل:</label>
           <textarea id="carousel-textarea" style="min-height:170px;" oninput="carouselRawText=this.value;renderCarouselPreview();">${escapeHtml(carouselRawText)}</textarea>
         </div>
         <div id="carousel-preview-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px;">
-          ${slides.map((sl, i) => {
-            const lines = sl.split("\n");
-            const heading = lines[0] || "";
-            const rest = lines.slice(1).join("\n");
-            return `
-              <div style="aspect-ratio:1/1;background:${t.bg};color:${t.text};border:1px solid ${t.border};border-radius:14px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
-                <div style="display:flex;justify-content:space-between;font-size:0.75rem;opacity:0.8;">
-                  <span>${escapeHtml(ownerHandle)}</span>
-                  <span style="color:${t.accent};font-weight:700;">${i + 1} / ${slides.length}</span>
-                </div>
-                <div>
-                  <h3 style="margin:0 0 10px;font-size:1.15rem;color:${t.accent};line-height:1.4;">${escapeHtml(heading)}</h3>
-                  <div style="font-size:0.9rem;line-height:1.65;white-space:pre-line;">${escapeHtml(rest)}</div>
-                </div>
-                <div style="font-size:0.74rem;opacity:0.75;border-top:1px solid ${t.border};padding-top:8px;">${escapeHtml(brandTag)}</div>
-              </div>
-            `;
-          }).join("")}
+          ${buildCarouselGridHtml()}
         </div>
       `;
     }
@@ -2018,7 +2508,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       ` : `<div class="empty">لا توجد منشورات مسجلة بعد في سجل النمو.</div>`;
 
-      return kpis + logForm + postsTable;
+      const publishedTable = (gm.published_log || []).length ? `
+        <div class="card" style="margin-top:16px;">
+          <h3 class="card-title" style="margin-bottom:10px;">🚀 سجل المسودات المنشورة من لوحة التحكم</h3>
+          <div class="md-table-wrap">
+            <table class="md-table">
+              <thead><tr><th>التاريخ</th><th>المنصة</th><th>النوع</th><th>العنوان</th></tr></thead>
+              <tbody>
+                ${gm.published_log.map(p => `<tr><td>${escapeHtml(p.posted_at || "")}</td><td>${platformBadge(p.platform)}</td><td><span class="badge">${escapeHtml(p.type || "post")}</span></td><td>${escapeHtml(p.title || "")}</td></tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : "";
+
+      return kpis + logForm + postsTable + publishedTable;
     }
 
     function renderSettings() {
@@ -2041,16 +2545,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div><label style="font-size:0.8rem;color:var(--muted);">Local Base URL (Ollama / KLLM)</label><input id="set-local-url" class="input" style="width:100%;" value="${escapeHtml(s.local_base_url || "http://127.0.0.1:11434/v1")}" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Local Model Name</label><input id="set-local-model" class="input" style="width:100%;" value="${escapeHtml(s.local_model || "qwen2.5:14b")}" /></div>
               <hr style="border:none;border-top:1px solid var(--border);" />
-              <h3 class="card-title" style="margin:0;">📲 إشعارات الموبايل (Telegram & Email)</h3>
+              <h3 class="card-title" style="margin:0;">📲 إشعارات الموبايل وقراءة البريد (Telegram & Gmail IMAP/SMTP)</h3>
               <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Bot Token ${s.has_telegram_bot_token ? "✅" : ""}</label><input id="set-tg-token" class="input" style="width:100%;" value="${escapeHtml(s.telegram_bot_token || "")}" placeholder="123456:ABC-DEF..." /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Chat ID</label><input id="set-tg-chat" class="input" style="width:100%;" value="${escapeHtml(s.telegram_chat_id || "")}" placeholder="123456789" /></div>
-              <div><label style="font-size:0.8rem;color:var(--muted);">Gmail Address (SMTP User)</label><input id="set-smtp-user" class="input" style="width:100%;" value="${escapeHtml(s.smtp_user || "")}" placeholder="yourname@gmail.com" /></div>
-              <div><label style="font-size:0.8rem;color:var(--muted);">Gmail App Password ${s.has_smtp_password ? "✅ (محفوظ)" : "(من إعدادات أمان Google)"}</label><input id="set-smtp-pass" class="input" style="width:100%;" value="${escapeHtml(s.smtp_password || "")}" placeholder="xxxx xxxx xxxx xxxx" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Gmail Address (للإرسال وقراءة الوارد)</label><input id="set-smtp-user" class="input" style="width:100%;" value="${escapeHtml(s.smtp_user || "")}" placeholder="yourname@gmail.com" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Gmail App Password ${s.has_smtp_password ? "✅ (محفوظ)" : "(16 حرف من Google App Passwords)"}</label><input id="set-smtp-pass" class="input" style="width:100%;" value="${escapeHtml(s.smtp_password || "")}" placeholder="xxxx xxxx xxxx xxxx" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">البريد المستلم (Email To — اختياري)</label><input id="set-email-to" class="input" style="width:100%;" value="${escapeHtml(s.email_to || "")}" placeholder="you@gmail.com" /></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
                 ${IS_LIVE ? `<button type="submit" class="btn btn-primary">💾 حفظ الإعدادات</button>
                 <button type="button" class="btn btn-success" onclick="testNotify('telegram')">📲 اختبار Telegram</button>
-                <button type="button" class="btn" onclick="testNotify('email')">📧 اختبار Email</button>` : `<span class="badge">افتح عبر Start-Manager.bat للتعديل</span>`}
+                <button type="button" class="btn" onclick="testNotify('email')">📧 اختبار إرسال Email</button>
+                <button type="button" class="btn btn-success" onclick="syncImapNow()">📥 سحب الوارد الآن (IMAP)</button>` : `<span class="badge">افتح عبر Start-Manager.bat للتعديل</span>`}
               </div>
             </div>
           </form>
@@ -2587,11 +3092,45 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast("جاري إعادة الصياغة بالـ AI...");
       try {
         const r = await apiPost("/api/ai/rewrite", { text: getActiveDraftText(d), style });
-        await apiPost("/api/drafts/update", { path, body: r.rewritten });
+        const variants = parseDraftVariants(d.body);
+        let newBody = r.rewritten;
+        if (variants.hasVariants) {
+          const curVar = selectedVariants[d.path] || "short";
+          const nextShort = curVar === "short" ? r.rewritten : variants.short;
+          const nextDeep = curVar === "deep" ? r.rewritten : variants.deep;
+          newBody = `<!-- VARIANT_SHORT -->\n${nextShort}\n<!-- END_VARIANT_SHORT -->\n\n<!-- VARIANT_DEEP -->\n${nextDeep}\n<!-- END_VARIANT_DEEP -->`;
+        }
+        await apiPost("/api/drafts/update", { path, body: newBody, skip_style_memory: true });
         showToast("تمت إعادة الصياغة وحفظها للمراجعة!");
       } catch (e) { showToast("خطأ: " + e.message); }
     };
     let syncPoller = null;
+    function getClipperBookmarkletHref() {
+      const code = `(function(){var h=location.hostname,p=h.includes('linkedin')?'linkedin':(h.includes('x.com')||h.includes('twitter.com')?'x':'');if(!p){alert('افتح صفحة X أو LinkedIn أولاً ثم اضغط على هذا الزر.');return;}var items=[];if(p==='x'){document.querySelectorAll('article[data-testid="tweet"]').forEach(function(a){if(items.length>=10)return;var t=a.querySelector('[data-testid="tweetText"]');var u=a.querySelector('[data-testid="User-Name"]');var l=a.querySelector('a[href*="/status/"]');var txt=t?t.innerText.trim():'';if(txt.length>20)items.push({author:u?u.innerText.split('\\n')[0]:'X User',text:txt.slice(0,900),url:l?l.href:location.href});});}else{document.querySelectorAll('.feed-shared-update-v2,[data-urn*="activity"]').forEach(function(a){if(items.length>=10)return;var txt=(a.innerText||'').trim();if(txt.length>40){var lines=txt.split('\\n').filter(Boolean);items.push({author:lines[0]||'LinkedIn',text:lines.slice(0,8).join(' ').slice(0,900),url:location.href});}});}if(!items.length){alert('لم يتم العثور على منشورات ظاهرة في الصفحة — اعمل Scroll بسيط وجرّب تاني.');return;}var payload=JSON.stringify({platform:p,items:items});window.open('http://127.0.0.1:8765/#cc_import='+encodeURIComponent(payload),'_blank');})();`;
+      return "javascript:" + code;
+    }
+
+    window.syncImapNow = async function() {
+      showToast("📥 جاري سحب أحدث رسائل Gmail عبر IMAP...");
+      try {
+        const res = await apiPost("/api/imap/sync", { limit: 12 });
+        showToast(res.message || "تمت مزامنة البريد الإلكتروني!");
+      } catch (e) { showToast("خطأ IMAP: " + e.message); }
+    };
+
+    window.submitManualSocialImport = async function(ev) {
+      ev.preventDefault();
+      const platform = document.getElementById("imp-plat").value;
+      const raw_text = document.getElementById("imp-raw").value.trim();
+      if (!raw_text) return;
+      showToast("⏳ جاري تحليل المنشورات وتوليد البطاقات والمسودات...");
+      try {
+        const res = await apiPost("/api/import/social", { platform, raw_text });
+        document.getElementById("imp-raw").value = "";
+        showToast(res.message || "تم الاستيراد بنجاح!");
+      } catch (e) { showToast("خطأ الاستيراد: " + e.message); }
+    };
+
     window.syncExternalNow = async function() {
       const bar = document.getElementById("sync-progress-bar");
       if (bar) bar.style.display = "block";
@@ -2699,7 +3238,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     };
     window.renderCarouselPreview = function() {
       const grid = document.getElementById("carousel-preview-grid");
-      if (grid) render();
+      if (!grid) return;
+      grid.innerHTML = buildCarouselGridHtml();
+      const exportBtn = document.getElementById("export-carousel-btn");
+      if (exportBtn) {
+        const count = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean).length;
+        exportBtn.textContent = `🖨️ تصدير PDF جاهز لـ LinkedIn (${count} شرائح)`;
+      }
     };
     window.exportCarouselPdf = function() {
       const themes = {
@@ -2746,6 +3291,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     renderSidebar();
     render();
+
+    if (IS_LIVE && location.hash && location.hash.startsWith("#cc_import=")) {
+      (async () => {
+        try {
+          const rawJson = decodeURIComponent(location.hash.slice("#cc_import=".length));
+          history.replaceState(null, "", location.pathname);
+          const payload = JSON.parse(rawJson);
+          switchTab("feed");
+          showToast("⏳ جاري استيراد منشورات " + (payload.platform === "linkedin" ? "LinkedIn" : "X") + " وتوليد البطاقات والمسودات...");
+          const res = await apiPost("/api/import/social", payload);
+          showToast(res.message || "تم الاستيراد بنجاح!");
+        } catch (e) {
+          showToast("خطأ في استيراد Clipper: " + e.message);
+        }
+      })();
+    }
   </script>
 </body>
 </html>
@@ -2760,25 +3321,11 @@ def render_dashboard_html(data: dict[str, Any] | None = None) -> str:
 
 
 def main() -> None:
-    DASHBOARD_DIR.mkdir(parents=True, exist_ok=True)
-    for subdir in [
-        ROOT / "digests",
-        ROOT / "weekly",
-        ROOT / "playbooks",
-        ROOT / "papers",
-        ROOT / "inbox",
-        ROOT / "drafts",
-        ROOT / "knowledge" / "ai-agents",
-        ROOT / "knowledge" / "research-nursing",
-        ROOT / "knowledge" / "automation",
-        ROOT / "skill-proposals",
-        ROOT / "state",
-    ]:
-        subdir.mkdir(parents=True, exist_ok=True)
-
+    ensure_initialized()
     data = collect_data()
-    DASHBOARD_HTML.write_text(render_dashboard_html(data), encoding="utf-8")
-    print(f"Command Center v5 rebuilt successfully: {DASHBOARD_HTML}")
+    out_html = _path_for(DASHBOARD_HTML, _DEFAULT_DASHBOARD_HTML, "dashboard/index.html")
+    atomic_write_text(out_html, render_dashboard_html(data))
+    print(f"Command Center v5 rebuilt successfully: {out_html}")
     print(f"Stats: {data['stats']}")
 
 

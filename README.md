@@ -51,19 +51,21 @@ On first launch, the app automatically copies `config/*.example.*` into `config/
 ### 2. Personalize Your Config
 Edit `config/accounts.json`, `config/linkedin.json`, and `config/sources.json` with your own `@handle`, brand tagline, X Lists, and research/GitHub search queries.
 
-### 3. Configure Live AI & Notifications (Optional)
-Open **`⚙️ الإعدادات والأتمتة` (Settings)** inside the Dashboard to add:
-- A free **Gemini API Key** (from Google AI Studio) or local **Ollama** URL
-- Your **Telegram Bot Token & Chat ID** for daily mobile flash briefs
-- Click **🔄 Pull Latest Intel** to fetch fresh papers (`PubMed`, `arXiv`), `GitHub` repos, and `Hacker News` stories immediately!
+### 3. Configure Live AI, Gmail (IMAP/SMTP) & X / LinkedIn (Standalone — No Antigravity Required)
+Open **`⚙️ الإعدادات والأتمتة` (Settings)** inside the Dashboard:
+- **AI Engine:** Add a free **Gemini API Key** (from Google AI Studio) or local **Ollama** URL.
+- **Gmail (Read Inbox + Send Alerts):** Enter your Gmail address and a 16-character **Google App Password** (from Google Account -> Security -> 2-Step Verification -> App passwords). Click **📥 سحب الوارد الآن (IMAP)** in Settings or Inbox to pull and triage emails directly!
+- **X (Twitter) & LinkedIn (1-Click Clipper):** Open **🔥 الخلاصة الذكية (Smart Feed)** -> expand **🌐 سحب من X و LinkedIn و Gmail** -> drag **`📌 X / LinkedIn Clipper`** to your Chrome Bookmarks Bar. Whenever you're browsing X or LinkedIn logged in, click the bookmarklet once to import visible posts straight into Smart Feed & Drafts Studio!
+- **Research & Tech:** Click **🔄 اسحب الجديد الآن** to fetch fresh papers (`PubMed`, `arXiv`), `GitHub` repos, and `Hacker News` stories immediately.
 
 ---
 
 ## 🇪🇬 تشغيل سريع بالعربية
 1. نزّل المشروع وشغّل **`Start-Manager.bat`** (على ويندوز) أو **`./start.sh`** (على ماك/لينكس).
 2. عند أول تشغيل، ينشئ البرنامج ملفات الإعدادات تلقائياً من قوالب `config/*.example.*` ويفتح لوحة التحكم على `http://127.0.0.1:8765`.
-3. عدّل اسم حسابك ومجالاتك في `config/accounts.json`، وأضف مفتاح `Gemini API` أو `Telegram Bot` من تبويب **⚙️ الإعدادات** داخل المتصفح.
-4. جميع بياناتك الخاصة، ومفاتيحك، ومسوداتك محمية تماماً داخل `.gitignore` ولا تُرفع أبداً عند نشر الكود.
+3. عدّل اسم حسابك ومجالاتك في `config/accounts.json`، وأضف مفتاح `Gemini API` وبريدك + **Google App Password** من تبويب **⚙️ الإعدادات** لتفعيل الذكاء الاصطناعي وقراءة إيميلات Gmail (IMAP) مباشرة.
+4. لسحب منشورات **X (تويتر)** و**LinkedIn** بدون Antigravity: اسحب زر **`📌 X / LinkedIn Clipper`** من تبويب **🔥 الخلاصة الذكية** إلى شريط المفضلة في Chrome، واضغط عليه ضغطة واحدة وأنت تتصفح حسابك.
+5. جميع بياناتك الخاصة، ومفاتيحك، ومسوداتك محمية تماماً داخل `.gitignore` ولا تُرفع أبداً عند نشر الكود.
 
 ---
 
