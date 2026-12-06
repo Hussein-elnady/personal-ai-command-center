@@ -625,6 +625,7 @@ def ensure_initialized() -> None:
         ROOT / "knowledge" / "research-nursing",
         ROOT / "knowledge" / "automation",
         ROOT / "skill-proposals",
+        ROOT / "carousels",
         _path_for(DASHBOARD_DIR, _DEFAULT_DASHBOARD_DIR, "dashboard"),
     ):
         subdir.mkdir(parents=True, exist_ok=True)
@@ -691,6 +692,7 @@ def collect_data() -> dict[str, Any]:
     drafts = load_markdown_folder(ROOT / "drafts")
     knowledge = load_markdown_folder(ROOT / "knowledge")
     proposals = load_markdown_folder(ROOT / "skill-proposals")
+    carousels = load_markdown_folder(ROOT / "carousels")
     inbox = load_markdown_folder(ROOT / "inbox")
     installed_skills = load_installed_skills()
     items_state = load_items_state()
@@ -760,6 +762,7 @@ def collect_data() -> dict[str, Any]:
         "drafts": drafts,
         "knowledge": knowledge,
         "proposals": proposals,
+        "carousels": carousels,
         "installed_skills": installed_skills,
     }
 
@@ -1244,7 +1247,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let carouselGenBusy = false;
     let carouselTopic = "";
     let carouselContext = "";
-    let carouselRawText = "عنوان الـ Carousel الرئيسي\nملخص عملي من رصد اليوم\n---\n1. النقطة الأولى\nاشرح الفكرة الرئيسية في سطرين واضحين.\n---\n2. النقطة الثانية\nأضف مثالاً أو رقماً واقعياً.\n---\nالخلاصة\nخطوة عملية واضحة لمتابعيك.";
+    let carouselBrandBadge = "";
+    let carouselRawText = "عنوان الـ Carousel الرئيسي\nملخص عملي من رصد اليوم\n@kpi 86% | انخفاض الإرهاق\n@kpi 3x | سرعة التوثيق\n---\n1. النقطة الأولى\nاشرح الفكرة الرئيسية في سطرين واضحين.\n---\n2. مقارنة سريعة\n@vs النص الحر : هلوسة أعلى | Ontology : دقة ثابتة\n---\nالخلاصة\nخطوة عملية واضحة لمتابعيك.";
     let citationModalData = null;
     let quickUrlSummary = null;
     const selectedVariants = {};
@@ -2428,23 +2432,75 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       light:   { name: "📄 Clean Light",     bg: "linear-gradient(135deg,#ffffff 0%,#f1f5f9 100%)", flatBg: "#ffffff", text: "#0f172a", accent: "#4f46e5", border: "#cbd5e1", pill: "rgba(79,70,229,0.1)" }
     };
 
-    function formatSlideBodyHtml(rest, t, scale) {
-      const sz = scale === "sm" ? "0.82rem" : (scale === "lg" ? "1.02rem" : "0.9rem");
+    function formatSlideBodyHtml(rest, t, scale, isExport = false) {
+      const sz = isExport ? "32px" : (scale === "sm" ? "0.82rem" : (scale === "lg" ? "1.02rem" : "0.9rem"));
+      const kpiNumSz = isExport ? "52px" : "1.35rem";
+      const kpiLblSz = isExport ? "22px" : "0.75rem";
+      const padSm = isExport ? "18px 20px" : "8px 10px";
       const lines = String(rest || "").split("\n");
-      return lines.map(ln => {
+      const out = [];
+      let kpiBuf = [];
+
+      const flushKpis = () => {
+        if (!kpiBuf.length) return;
+        const cols = kpiBuf.length >= 3 ? 3 : kpiBuf.length;
+        out.push(`<div style="display:grid;grid-template-columns:repeat(${cols},1fr);gap:${isExport ? "18px" : "8px"};margin:${isExport ? "14px 0" : "6px 0"};">` +
+          kpiBuf.map(k => `<div style="background:${t.pill};border:1px solid ${t.border};border-radius:${isExport ? "18px" : "10px"};padding:${padSm};text-align:center;"><div style="font-size:${kpiNumSz};font-weight:800;color:${t.accent};line-height:1.15;">${escapeHtml(k.val)}</div><div style="font-size:${kpiLblSz};opacity:0.9;margin-top:4px;">${escapeHtml(k.lbl)}</div></div>`).join("") +
+          `</div>`);
+        kpiBuf = [];
+      };
+
+      lines.forEach(ln => {
         const s = ln.trim();
-        if (!s) return `<div style="height:6px;"></div>`;
+        if (s.startsWith("@kpi ")) {
+          const parts = s.slice(5).split("|").map(x => x.trim());
+          kpiBuf.push({ val: parts[0] || "—", lbl: parts[1] || "" });
+          return;
+        }
+        flushKpis();
+        if (!s) { out.push(`<div style="height:${isExport ? "14px" : "6px"};"></div>`); return; }
+
+        if (s.startsWith("@chart ")) {
+          const parts = s.slice(7).split("|").map(x => x.trim());
+          const lbl = parts[0] || "";
+          const rawVal = parts[1] || "50%";
+          const num = parseFloat(rawVal.replace(/[^0-9.]/g, "")) || 0;
+          const pct = Math.max(5, Math.min(100, num));
+          out.push(`<div style="margin:${isExport ? "14px 0" : "6px 0"};">
+            <div style="display:flex;justify-content:space-between;font-size:${isExport ? "26px" : "0.78rem"};margin-bottom:4px;"><span>${escapeHtml(lbl)}</span><strong style="color:${t.accent};">${escapeHtml(rawVal)}</strong></div>
+            <div style="height:${isExport ? "22px" : "10px"};background:${t.pill};border-radius:999px;overflow:hidden;border:1px solid ${t.border};"><div style="height:100%;width:${pct}%;background:${t.accent};border-radius:999px;"></div></div>
+          </div>`);
+          return;
+        }
+
+        if (s.startsWith("@vs ")) {
+          const sides = s.slice(4).split("|").map(x => x.trim());
+          const parseSide = (raw) => {
+            const idx = raw.indexOf(":");
+            return idx > 0 ? { h: raw.slice(0, idx).trim(), b: raw.slice(idx + 1).trim() } : { h: "خيار", b: raw };
+          };
+          const L = parseSide(sides[0] || "");
+          const R = parseSide(sides[1] || "");
+          out.push(`<div style="display:grid;grid-template-columns:1fr 1fr;gap:${isExport ? "18px" : "8px"};margin:${isExport ? "14px 0" : "6px 0"};text-align:start;">
+            <div style="background:${t.pill};border:1px solid ${t.border};border-radius:${isExport ? "16px" : "10px"};padding:${padSm};"><div style="font-size:${isExport ? "24px" : "0.78rem"};font-weight:800;color:${t.accent};margin-bottom:4px;">${escapeHtml(L.h)}</div><div style="font-size:${isExport ? "24px" : "0.78rem"};line-height:1.45;">${escapeHtml(L.b)}</div></div>
+            <div style="background:${t.pill};border:1px solid ${t.accent};border-radius:${isExport ? "16px" : "10px"};padding:${padSm};"><div style="font-size:${isExport ? "24px" : "0.78rem"};font-weight:800;color:${t.accent};margin-bottom:4px;">${escapeHtml(R.h)}</div><div style="font-size:${isExport ? "24px" : "0.78rem"};line-height:1.45;">${escapeHtml(R.b)}</div></div>
+          </div>`);
+          return;
+        }
+
         let html = escapeHtml(s)
           .replace(/\*\*(.+?)\*\*/g, `<strong style="color:${t.accent};">$1</strong>`)
           .replace(/`([^`]+)`/g, `<code style="background:${t.pill};color:${t.accent};padding:1px 6px;border-radius:4px;font-size:0.86em;">$1</code>`);
         if (s.startsWith(">")) {
-          return `<div style="background:${t.pill};border-inline-start:3px solid ${t.accent};padding:8px 12px;border-radius:8px;margin:6px 0;font-size:${sz};line-height:1.55;">${html.replace(/^&gt;\s*/, "")}</div>`;
+          out.push(`<div style="background:${t.pill};border-inline-start:3px solid ${t.accent};padding:${padSm};border-radius:8px;margin:6px 0;font-size:${sz};line-height:1.55;">${html.replace(/^&gt;\s*/, "")}</div>`);
+        } else if (/^[-•*]\s+/.test(s)) {
+          out.push(`<div style="display:flex;gap:7px;align-items:flex-start;margin:4px 0;font-size:${sz};line-height:1.55;"><span style="color:${t.accent};font-weight:700;">●</span><span>${html.replace(/^[-•*]\s+/, "")}</span></div>`);
+        } else {
+          out.push(`<div style="font-size:${sz};line-height:1.6;margin:3px 0;">${html}</div>`);
         }
-        if (/^[-•*]\s+/.test(s)) {
-          return `<div style="display:flex;gap:7px;align-items:flex-start;margin:4px 0;font-size:${sz};line-height:1.55;"><span style="color:${t.accent};font-weight:700;">●</span><span>${html.replace(/^[-•*]\s+/, "")}</span></div>`;
-        }
-        return `<div style="font-size:${sz};line-height:1.6;margin:3px 0;">${html}</div>`;
-      }).join("");
+      });
+      flushKpis();
+      return out.join("");
     }
 
     function buildCarouselGridHtml() {
@@ -2452,6 +2508,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const slides = carouselRawText.split(/\n---\n/).map(s => s.trim()).filter(Boolean);
       const ownerHandle = DATA.accounts_config.owner_handle || "@your_handle";
       const brandTag = DATA.accounts_config.brand_tagline || "Personal AI Command Center";
+      const badgeTxt = (carouselBrandBadge || ownerHandle.replace("@", "").slice(0, 2).toUpperCase());
       const ratioCss = carouselRatio === "4/5" ? "4/5" : (carouselRatio === "9/16" ? "9/16" : "1/1");
       const hSize = carouselFontScale === "sm" ? "1.05rem" : (carouselFontScale === "lg" ? "1.32rem" : "1.18rem");
 
@@ -2465,8 +2522,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         return `
           <div style="aspect-ratio:${ratioCss};background:${t.bg};color:${t.text};border:1px solid ${t.border};border-radius:16px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 8px 24px rgba(0,0,0,0.22);overflow:hidden;">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;opacity:0.85;">
-              <span style="font-weight:600;">${escapeHtml(ownerHandle)}</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;opacity:0.9;">
+              <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;">
+                <span style="background:${t.accent};color:#090d16;padding:2px 7px;border-radius:6px;font-weight:800;font-size:0.7rem;">${escapeHtml(badgeTxt)}</span>
+                ${escapeHtml(ownerHandle)}
+              </span>
               <span style="background:${t.pill};color:${t.accent};padding:2px 9px;border-radius:999px;font-weight:700;">${roleTag}</span>
             </div>
             <div style="${isCover ? "text-align:center;margin:auto 0;" : ""}">
@@ -2514,7 +2574,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </form>
       ` : "";
 
-      return aiArchitect + `
+      const savedCarousels = DATA.carousels || [];
+      const savedLib = savedCarousels.length ? `
+        <details class="card" style="margin-bottom:14px;padding:12px 14px;">
+          <summary style="cursor:pointer;font-weight:700;font-size:0.88rem;">🗂️ مكتبة التصاميم المحفوظة (${savedCarousels.length})</summary>
+          <div style="margin-top:10px;display:grid;gap:8px;">
+            ${savedCarousels.map((c, idx) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:8px;flex-wrap:wrap;">
+                <div>
+                  <strong style="font-size:0.86rem;">${escapeHtml(c.title)}</strong>
+                  <span class="badge" style="margin-inline-start:6px;">${escapeHtml(c.theme || "indigo")} · ${escapeHtml(c.ratio || "1/1")}</span>
+                  <span class="badge">${escapeHtml(c.date || "")}</span>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-sm btn-primary" onclick="loadSavedCarousel(${idx})">📂 فتح</button>
+                  ${IS_LIVE ? `<button class="btn btn-sm btn-danger" onclick="deleteSavedCarousel('${escapeHtml(c.path)}')">🗑️</button>` : ""}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </details>
+      ` : "";
+
+      return aiArchitect + savedLib + `
         <div class="card" style="margin-bottom:16px;">
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px;">
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -2523,19 +2605,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               `).join("")}
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${IS_LIVE ? `<button class="btn btn-sm" onclick="saveCurrentCarousel()">💾 حفظ التصميم</button>` : ""}
               <button id="export-carousel-png-btn" class="btn btn-sm btn-success" onclick="exportCarouselPngs()">🖼️ تحميل PNGs (${slides.length})</button>
               <button id="export-carousel-btn" class="btn btn-sm btn-primary" onclick="exportCarouselPdf()">🖨️ تصدير PDF (${slides.length} شرائح)</button>
             </div>
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px;padding-top:8px;border-top:1px solid var(--border);">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;padding-top:8px;border-top:1px solid var(--border);">
             <span style="font-size:0.78rem;color:var(--muted);">المقاس:</span>
-            <button class="btn btn-sm ${carouselRatio==="1/1"?"btn-primary":""}" onclick="carouselRatio='1/1';render();">⬛ 1:1 مربع</button>
-            <button class="btn btn-sm ${carouselRatio==="4/5"?"btn-primary":""}" onclick="carouselRatio='4/5';render();">📱 4:5 LinkedIn طولي</button>
-            <button class="btn btn-sm ${carouselRatio==="9/16"?"btn-primary":""}" onclick="carouselRatio='9/16';render();">📊 9:16 انفوجرافيك</button>
-            <span style="font-size:0.78rem;color:var(--muted);margin-inline-start:8px;">الخط:</span>
+            <button class="btn btn-sm ${carouselRatio==="1/1"?"btn-primary":""}" onclick="carouselRatio='1/1';render();">⬛ 1:1</button>
+            <button class="btn btn-sm ${carouselRatio==="4/5"?"btn-primary":""}" onclick="carouselRatio='4/5';render();">📱 4:5</button>
+            <button class="btn btn-sm ${carouselRatio==="9/16"?"btn-primary":""}" onclick="carouselRatio='9/16';render();">📊 9:16</button>
+            <span style="font-size:0.78rem;color:var(--muted);margin-inline-start:6px;">الخط:</span>
             <button class="btn btn-sm ${carouselFontScale==="sm"?"btn-primary":""}" onclick="carouselFontScale='sm';render();">S</button>
             <button class="btn btn-sm ${carouselFontScale==="md"?"btn-primary":""}" onclick="carouselFontScale='md';render();">M</button>
             <button class="btn btn-sm ${carouselFontScale==="lg"?"btn-primary":""}" onclick="carouselFontScale='lg';render();">L</button>
+            <span style="font-size:0.78rem;color:var(--muted);margin-inline-start:6px;">شارة الشعار:</span>
+            <input class="input" style="width:95px;padding:4px 8px;font-size:0.78rem;" value="${escapeHtml(carouselBrandBadge)}" oninput="carouselBrandBadge=this.value;renderCarouselPreview();" placeholder="HE / 🩺" />
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px;">
+            <span style="font-size:0.78rem;color:var(--muted);">إدراج بلوك انفوجرافيك:</span>
+            <button type="button" class="btn btn-sm" onclick="insertCarouselSnippet('\\n@kpi 86% | نسبة التحسن')">+ 📊 KPI Card</button>
+            <button type="button" class="btn btn-sm" onclick="insertCarouselSnippet('\\n@chart دقة التوثيق | 92%')">+ 📈 Bar Chart</button>
+            <button type="button" class="btn btn-sm" onclick="insertCarouselSnippet('\\n@vs النص الحر : هلوسة أعلى | Ontology : دقة ثابتة')">+ ⚖️ مقارنة 2-عمود</button>
+            <button type="button" class="btn btn-sm" onclick="insertCarouselSnippet('\\n---\\nعنوان الشريحة الجديدة\\n- النقطة الأولى')">+ 📑 شريحة جديدة</button>
           </div>
           <label style="font-size:0.8rem;color:var(--muted);display:block;margin-bottom:4px;">محرر الشرائح (افصل بين الشرائح بـ <code>---</code>، يدعم <code>**عريض**</code> و <code>- نقاط</code> و <code>&gt; مربع تمييز</code>):</label>
           <textarea id="carousel-textarea" style="min-height:175px;" oninput="carouselRawText=this.value;renderCarouselPreview();">${escapeHtml(carouselRawText)}</textarea>
@@ -3584,7 +3676,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const isCover = slides.length > 1 && i === 0;
         const isLast = slides.length > 1 && i === slides.length - 1;
         const roleTag = isCover ? "COVER" : (isLast ? "CTA / SUMMARY" : `${i + 1} / ${slides.length}`);
-        const svgHtml = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" dir="rtl" style="width:${w}px;height:${h}px;background:${t.flatBg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;font-family:'Segoe UI',Tahoma,sans-serif;"><div style="display:flex;justify-content:space-between;align-items:center;font-size:28px;opacity:0.85;"><span>${escapeHtml(ownerHandle)}</span><span style="color:${t.accent};font-weight:700;">${roleTag}</span></div><div style="${isCover ? "text-align:center;margin:auto 0;" : ""}"><h1 style="margin:0 0 28px;font-size:${isCover ? 64 : 52}px;color:${t.accent};line-height:1.35;">${escapeHtml(heading)}</h1><div style="font-size:34px;line-height:1.65;white-space:pre-line;">${escapeHtml(rest)}</div></div><div style="font-size:24px;opacity:0.78;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between;"><span>${escapeHtml(brandTag)}</span><span>${i + 1} / ${slides.length}</span></div></div></foreignObject></svg>`;
+        const svgHtml = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" dir="rtl" style="width:${w}px;height:${h}px;background:${t.flatBg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;font-family:'Segoe UI',Tahoma,sans-serif;"><div style="display:flex;justify-content:space-between;align-items:center;font-size:28px;opacity:0.9;"><span>${escapeHtml(ownerHandle)}</span><span style="color:${t.accent};font-weight:700;">${roleTag}</span></div><div style="${isCover ? "text-align:center;margin:auto 0;" : ""}"><h1 style="margin:0 0 28px;font-size:${isCover ? 64 : 52}px;color:${t.accent};line-height:1.35;">${escapeHtml(heading)}</h1><div>${formatSlideBodyHtml(rest, t, "lg", true)}</div></div><div style="font-size:24px;opacity:0.78;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between;"><span>${escapeHtml(brandTag)}</span><span>${i + 1} / ${slides.length}</span></div></div></foreignObject></svg>`;
         const blob = new Blob([svgHtml], { type: "image/svg+xml;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         await new Promise((resolve) => {
@@ -3616,8 +3708,53 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const w = 1080;
       const h = carouselRatio === "4/5" ? 1350 : (carouselRatio === "9/16" ? 1920 : 1080);
       const win = window.open("", "_blank");
-      win.document.write(`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>LinkedIn Carousel — ${escapeHtml(ownerHandle)}</title><style>@page{size:${w}px ${h}px;margin:0}body{margin:0;font-family:"Segoe UI","Cairo",Tahoma,sans-serif;background:#000}.slide{width:${w}px;height:${h}px;page-break-after:always;background:${t.bg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between}.hdr{display:flex;justify-content:space-between;font-size:28px;opacity:.85}.ttl{font-size:54px;color:${t.accent};margin:0 0 32px;line-height:1.35}.bdy{font-size:35px;line-height:1.7}.ftr{font-size:26px;opacity:.8;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between}</style></head><body>${slides.map((sl,i)=>{const ls=sl.split("\n");const isCover=slides.length>1&&i===0;return`<div class="slide"><div class="hdr"><span>${escapeHtml(ownerHandle)}</span><strong style="color:${t.accent}">${i+1} / ${slides.length}</strong></div><div style="${isCover?"text-align:center;margin:auto 0;":""}"><h1 class="ttl" style="${isCover?"font-size:66px;":""}">${escapeHtml((ls[0]||"").replace(/^#+\s*/,""))}</h1><div class="bdy">${formatSlideBodyHtml(ls.slice(1).join("\n"),t,"lg")}</div></div><div class="ftr"><span>${escapeHtml(ownerName)} • ${escapeHtml(brandTag)}</span><span>LinkedIn Carousel</span></div></div>`}).join("")}<script>setTimeout(()=>window.print(),300)<\/script></body></html>`);
+      win.document.write(`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>LinkedIn Carousel — ${escapeHtml(ownerHandle)}</title><style>@page{size:${w}px ${h}px;margin:0}body{margin:0;font-family:"Segoe UI","Cairo",Tahoma,sans-serif;background:#000}.slide{width:${w}px;height:${h}px;page-break-after:always;background:${t.bg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between}.hdr{display:flex;justify-content:space-between;font-size:28px;opacity:.85}.ttl{font-size:54px;color:${t.accent};margin:0 0 32px;line-height:1.35}.bdy{font-size:35px;line-height:1.7}.ftr{font-size:26px;opacity:.8;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between}</style></head><body>${slides.map((sl,i)=>{const ls=sl.split("\n");const isCover=slides.length>1&&i===0;return`<div class="slide"><div class="hdr"><span>${escapeHtml(ownerHandle)}</span><strong style="color:${t.accent}">${i+1} / ${slides.length}</strong></div><div style="${isCover?"text-align:center;margin:auto 0;":""}"><h1 class="ttl" style="${isCover?"font-size:66px;":""}">${escapeHtml((ls[0]||"").replace(/^#+\s*/,""))}</h1><div class="bdy">${formatSlideBodyHtml(ls.slice(1).join("\n"),t,"lg",true)}</div></div><div class="ftr"><span>${escapeHtml(ownerName)} • ${escapeHtml(brandTag)}</span><span>LinkedIn Carousel</span></div></div>`}).join("")}<script>setTimeout(()=>window.print(),300)<\/script></body></html>`);
       win.document.close();
+    };
+    window.insertCarouselSnippet = function(snippet) {
+      const ta = document.getElementById("carousel-textarea");
+      if (!ta) return;
+      const start = ta.selectionStart || ta.value.length;
+      ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(ta.selectionEnd || start);
+      carouselRawText = ta.value;
+      renderCarouselPreview();
+    };
+    window.saveCurrentCarousel = async function() {
+      const firstLine = (carouselRawText.split("\n")[0] || "تصميم Carousel").replace(/^#+\s*/, "").trim();
+      const title = prompt("اسم التصميم للحفظ في المكتبة:", carouselTopic || firstLine);
+      if (!title) return;
+      try {
+        const res = await apiPost("/api/carousels/save", {
+          title: title.trim(),
+          theme: carouselTheme,
+          ratio: carouselRatio,
+          font_scale: carouselFontScale,
+          mode: carouselMode,
+          brand_badge: carouselBrandBadge,
+          body: carouselRawText
+        });
+        showToast(res.message || "💾 تم حفظ التصميم!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.loadSavedCarousel = function(idx) {
+      const c = (DATA.carousels || [])[idx];
+      if (!c) return;
+      carouselTopic = c.title || "";
+      carouselTheme = c.theme || "indigo";
+      carouselRatio = c.ratio || "1/1";
+      carouselFontScale = c.font_scale || "md";
+      carouselMode = c.mode || "carousel";
+      carouselBrandBadge = c.brand_badge || "";
+      carouselRawText = c.body || "";
+      render();
+      showToast("📂 تم تحميل التصميم!");
+    };
+    window.deleteSavedCarousel = async function(path) {
+      if (!confirm("حذف هذا التصميم من المكتبة؟")) return;
+      try {
+        const res = await apiPost("/api/carousels/delete", { path });
+        showToast(res.message || "🗑️ تم الحذف.");
+      } catch (e) { showToast("خطأ: " + e.message); }
     };
 
     window.purgeSkill = async function(scope, name) {

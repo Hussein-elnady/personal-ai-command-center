@@ -20,6 +20,7 @@ playbooks/
 knowledge/
 skill-proposals/
 papers/
+carousels/
 
 # Built static dashboard (inlines personal data from the folders above)
 dashboard/index.html

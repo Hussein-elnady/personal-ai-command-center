@@ -1476,11 +1476,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if mode == "infographic":
                     prompt = (
                         "صمّم محتوى **انفوجرافيك شامل في شريحة واحدة** جاهز للنشر على LinkedIn بالعامية المصرية المهنية مع الحفاظ على المصطلحات الإنجليزية التقنية.\n"
-                        "ممنوع أي مقدمة مثل 'بالتأكيد'. أخرج النص الجاهز للشريحة فقط بالتنسيق التالي:\n"
-                        "السطر الأول: عنوان رئيسي جذاب وقصير (أقل من 8 كلمات)\n"
-                        "السطر الثاني: سطر فرعي يلخص المشكلة أو الرقم الأهم\n"
-                        "ثم 4 إلى 5 نقاط مرقّمة قصيرة ومكثفة (`- **العنوان:** شرح في سطر واحد`)\n"
-                        "وآخر سطر: `> الخلاصة: ...` (جملة تنفيذية قوية).\n\n"
+                        "استخدم بلوكات الانفوجرافيك الذكية التالية لجعل التصميم بصرياً وغنياً:\n"
+                        "- `@kpi الرقم أو النسبة | الوصف المختصر` (سطرين أو تلاتة لعمل كروت أرقام بارزة)\n"
+                        "- `@chart اسم العنصر | النسبة المئوية مثل 86%` (لعمل رسم بياني شريطي)\n"
+                        "- `@vs عنوان 1 : شرح مختصر | عنوان 2 : شرح مختصر` (لعمل مقارنة من عمودين)\n"
+                        "ممنوع أي مقدمة مثل 'بالتأكيد'. أخرج النص الجاهز للشريحة فقط:\n"
+                        "السطر الأول: عنوان رئيسي جذاب وقصير\n"
+                        "ثم استخدم 2-3 `@kpi` أو `@chart` أو `@vs` + 2-3 نقاط (`- **...:** ...`) + `> الخلاصة: ...`\n\n"
                         f"الموضوع: {topic}\n{context[:1400]}"
                     )
                 else:
@@ -1489,9 +1491,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "قواعد صارمة:\n"
                         "- افصل بين كل شريحة والتانية بـ `---` في سطر مستقل تماماً.\n"
                         "- الشريحة 1 (Cover): سطر أول عنوان خطّاف قصير + سطرين يشرحوا ليه القارئ يكمل تقليب.\n"
-                        "- الشرائح 2 إلى 5: كل شريحة فيها عنوان واضح في السطر الأول + 2 إلى 3 نقاط قصيرة (`- ...`) أو جملة `> نصيحة: ...`.\n"
+                        "- الشرائح الوسطى: نوّع بين النقاط (`- ...`) وبلوكات الانفوجرافيك الذكية عند وجود أرقام أو مقارنات:\n"
+                        "  `@kpi 86% | انخفاض الإرهاق` أو `@chart FHIR + SNOMED | 92%` أو `@vs النص الحر : هلوسة أعلى | Ontology : دقة ثابتة`\n"
                         "- الشريحة الأخيرة (CTA): خلاصة مركزة في 3 أسطر + سؤال واضح للنقاش.\n"
-                        "- ممنوع مقدمات AI المعلّبة أو كلام قبل الشريحة الأولى.\n\n"
+                        "- ممنوع مقدمات AI المعلّبة.\n\n"
                         f"الموضوع: {topic}\n{context[:1400]}"
                     )
                 slides_text = call_llm(prompt)
@@ -1499,6 +1502,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 # Strip accidental markdown code fences if model wrapped output
                 slides_text = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", slides_text).strip()
                 self.send_json({"ok": True, "slides_text": slides_text})
+                return
+
+            if req_path == "/api/carousels/save":
+                title = _clean_str(payload, "title")
+                body = _clean_str(payload, "body")
+                if not title or not body:
+                    raise ValueError("عنوان التصميم ومحتوى الشرائح مطلوبان")
+                theme = _clean_str(payload, "theme", "indigo") or "indigo"
+                ratio = _clean_str(payload, "ratio", "1/1") or "1/1"
+                font_scale = _clean_str(payload, "font_scale", "md") or "md"
+                mode = _clean_str(payload, "mode", "carousel") or "carousel"
+                brand_badge = _clean_str(payload, "brand_badge")
+                today = datetime.now().strftime("%Y-%m-%d")
+                stamp = datetime.now().strftime("%H%M%S")
+                slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:26] or "design"
+                meta = {
+                    "title": title[:90],
+                    "date": today,
+                    "theme": theme,
+                    "ratio": ratio,
+                    "font_scale": font_scale,
+                    "mode": mode,
+                    "brand_badge": brand_badge[:24],
+                }
+                with STATE_LOCK:
+                    target = _unique_md_path(ROOT / "carousels", f"{today}-{mode}-{slug}-{stamp}")
+                    atomic_write_text(target, serialize_markdown(meta, body))
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "💾 تم حفظ التصميم في مكتبة الـ Carousels!", "data": data})
+                return
+
+            if req_path == "/api/carousels/delete":
+                with STATE_LOCK:
+                    target = resolve_safe_path(payload.get("path", ""), "carousels")
+                    target.unlink()
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "🗑️ تم حذف التصميم.", "data": data})
                 return
 
             # --- Proposals ---
