@@ -1232,6 +1232,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let feedTopic = "";
     let feedSort = "newest";
     let lastFeedFilteredUnreadIds = [];
+    let playbookTypeFilter = "all";
+    let playbookStatusFilter = "all";
+    let showNewPlaybookForm = false;
+    let playbookGenBusy = false;
     let showNewDraftForm = false;
     let carouselTheme = "indigo";
     let carouselRawText = "عنوان الـ Carousel الرئيسي\nملخص عملي من رصد اليوم\n---\n1. النقطة الأولى\nاشرح الفكرة الرئيسية في سطرين واضحين.\n---\n2. النقطة الثانية\nأضف مثالاً أو رقماً واقعياً.\n---\nالخلاصة\nخطوة عملية واضحة لمتابعيك.";
@@ -2591,30 +2595,195 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `;
     }
 
-    function renderPlaybooks() {
-      const items = filterItems(DATA.playbooks || []);
-      if (!items.length) return `<div class="empty">لا توجد مشاريع أو مقارنات مطابقة حالياً.</div>`;
-      const actionLabels = {
-        "project": "🚀 مشروع عملي جاهز للتنفيذ",
-        "comparison": "⚖️ مقارنة أدوات ونماذج",
-        "playbook": "📋 دليل تطبيق خطوة بخطوة"
+    function extractPlaybookProgress(body) {
+      const lines = String(body || "").split(/\r?\n/);
+      let total = 0, done = 0;
+      lines.forEach(ln => {
+        const m = ln.match(/^\s*[-*]\s+\[([ xX])\]\s+/);
+        if (m) { total++; if (m[1].toLowerCase() === "x") done++; }
+      });
+      return { total, done };
+    }
+
+    function renderPlaybookBodyInteractive(pb) {
+      const raw = String(pb.body || "");
+      const lines = raw.split(/\r?\n/);
+      let taskIdx = 0;
+      let htmlParts = [];
+      let mdBuf = [];
+      const flushMd = () => {
+        if (mdBuf.length) {
+          htmlParts.push(`<div class="md-content">${renderMarkdown(mdBuf.join("\n"))}</div>`);
+          mdBuf = [];
+        }
       };
-      return `<div class="cards">${items.map(it => {
+      lines.forEach(ln => {
+        const m = ln.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+        if (m) {
+          flushMd();
+          const checked = m[1].toLowerCase() === "x";
+          const curIdx = taskIdx++;
+          htmlParts.push(`
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:6px 10px;margin:4px 0;background:var(--surface-2);border-radius:8px;cursor:pointer;${checked ? "opacity:0.65;text-decoration:line-through;" : ""}">
+              <input type="checkbox" ${checked ? "checked" : ""} ${IS_LIVE ? "" : "disabled"} onchange="togglePlaybookTask('${escapeHtml(pb.path)}', ${curIdx}, this.checked)" style="margin-top:4px;accent-color:var(--green);" />
+              <span style="font-size:0.88rem;line-height:1.5;">${renderInline(m[2])}</span>
+            </label>
+          `);
+        } else {
+          mdBuf.push(ln);
+        }
+      });
+      flushMd();
+      return htmlParts.join("");
+    }
+
+    function renderPlaybooks() {
+      const allPb = filterItems(DATA.playbooks || []);
+      const typeCounts = {
+        all: allPb.length,
+        project: allPb.filter(x => x.action_type === "project").length,
+        comparison: allPb.filter(x => x.action_type === "comparison").length,
+        playbook: allPb.filter(x => !x.action_type || x.action_type === "playbook").length
+      };
+      const statusCounts = {
+        all: allPb.length,
+        idea: allPb.filter(x => (x.status || "idea") === "idea").length,
+        in_progress: allPb.filter(x => x.status === "in_progress").length,
+        shipped: allPb.filter(x => x.status === "shipped").length
+      };
+
+      const toolbar = `
+        <div class="card" style="padding:12px 14px;margin-bottom:16px;">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              <button class="btn btn-sm ${playbookTypeFilter==="all"?"btn-primary":""}" onclick="playbookTypeFilter='all';render();">الكل (${typeCounts.all})</button>
+              <button class="btn btn-sm ${playbookTypeFilter==="project"?"btn-primary":""}" onclick="playbookTypeFilter='project';render();">🚀 مشاريع عملية (${typeCounts.project})</button>
+              <button class="btn btn-sm ${playbookTypeFilter==="comparison"?"btn-primary":""}" onclick="playbookTypeFilter='comparison';render();">⚖️ مقارنات أدوات (${typeCounts.comparison})</button>
+              <button class="btn btn-sm ${playbookTypeFilter==="playbook"?"btn-primary":""}" onclick="playbookTypeFilter='playbook';render();">📋 أدلة تطبيق (${typeCounts.playbook})</button>
+            </div>
+            ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="showNewPlaybookForm=!showNewPlaybookForm;render();">${showNewPlaybookForm ? "✕ إغلاق المولّد" : "➕ أنشئ مشروع / مقارنة بالـ AI"}</button>` : ""}
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:8px;border-top:1px solid var(--border);">
+            <span style="font-size:0.78rem;color:var(--muted);">حالة التنفيذ:</span>
+            <button class="btn btn-sm ${playbookStatusFilter==="all"?"btn-primary":""}" onclick="playbookStatusFilter='all';render();">الكل (${statusCounts.all})</button>
+            <button class="btn btn-sm ${playbookStatusFilter==="idea"?"btn-primary":""}" onclick="playbookStatusFilter='idea';render();">💡 فكرة (${statusCounts.idea})</button>
+            <button class="btn btn-sm ${playbookStatusFilter==="in_progress"?"btn-primary":""}" onclick="playbookStatusFilter='in_progress';render();">⚙️ قيد التنفيذ (${statusCounts.in_progress})</button>
+            <button class="btn btn-sm ${playbookStatusFilter==="shipped"?"btn-primary":""}" onclick="playbookStatusFilter='shipped';render();">✅ مكتمل (${statusCounts.shipped})</button>
+          </div>
+        </div>
+      `;
+
+      const genForm = (IS_LIVE && showNewPlaybookForm) ? `
+        <form class="card" style="margin-bottom:18px;border-inline-start:4px solid var(--accent);" onsubmit="generatePlaybookAi(event)">
+          <h3 class="card-title" style="margin-bottom:10px;">⚡ مولّد المشاريع والمقارنات بالذكاء الاصطناعي</h3>
+          <div class="inline-form" style="border:none;padding:0;margin-bottom:10px;">
+            <div>
+              <label>النوع</label>
+              <select id="pb-type">
+                <option value="project">🚀 مخطط مشروع عملي (Blueprint)</option>
+                <option value="comparison">⚖️ مقارنة أدوات / نماذج</option>
+                <option value="playbook">📋 دليل تنفيذ خطوة بخطوة</option>
+              </select>
+            </div>
+            <div>
+              <label>المجال</label>
+              <select id="pb-domain">
+                <option value="ai-agents">🤖 AI & Agents</option>
+                <option value="research-nursing">🏥 المعلوماتية الصحية والبحث</option>
+                <option value="automation">⚡ الإنتاجية والأتمتة</option>
+              </select>
+            </div>
+            <div>
+              <label>أو استلهم من بطاقة Smart Feed (اختياري)</label>
+              <select id="pb-feed-pick" onchange="pickFeedForPlaybook(this.value)">
+                <option value="">— اختر بطاقة حديثة —</option>
+                ${(DATA.atomic_items || []).slice(0, 15).map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml((a.title || "").slice(0, 65))}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="font-size:0.78rem;color:var(--muted);">عنوان المشروع أو المقارنة</label>
+            <input id="pb-topic" class="input" style="width:100%;" placeholder="مثلاً: مقارنة بين LangGraph و CrewAI لمشاريع الرعاية الصحية..." required />
+          </div>
+          <div style="margin-bottom:10px;">
+            <label style="font-size:0.78rem;color:var(--muted);">تفاصيل أو سياق إضافي (اختياري)</label>
+            <textarea id="pb-context" style="min-height:70px;" placeholder="أضف متطلباتك أو قيودك (مثلاً: تشغيل محلي بدون تكلفة API)..."></textarea>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="submit" class="btn btn-primary" ${playbookGenBusy ? "disabled" : ""}>${playbookGenBusy ? "⏳ جاري الإنشاء..." : "🪄 أنشئ المخطط الآن"}</button>
+            <button type="button" class="btn" onclick="showNewPlaybookForm=false;render();">إلغاء</button>
+          </div>
+        </form>
+      ` : "";
+
+      const items = allPb.filter(it => {
+        const typ = it.action_type || "playbook";
+        const st = it.status || "idea";
+        if (playbookTypeFilter !== "all" && typ !== playbookTypeFilter) return false;
+        if (playbookStatusFilter !== "all" && st !== playbookStatusFilter) return false;
+        return true;
+      });
+
+      if (!items.length) return toolbar + genForm + `<div class="empty">لا توجد مشاريع أو مقارنات مطابقة حالياً.</div>`;
+
+      const actionLabels = {
+        "project": "🚀 مشروع عملي",
+        "comparison": "⚖️ مقارنة أدوات",
+        "playbook": "📋 دليل تطبيق"
+      };
+      const statusLabels = {
+        "idea": { text: "💡 فكرة", cls: "pending" },
+        "in_progress": { text: "⚙️ قيد التنفيذ", cls: "ai-agents" },
+        "shipped": { text: "✅ مكتمل", cls: "approved" },
+        "archived": { text: "📦 مؤرشف", cls: "discarded" }
+      };
+
+      return toolbar + genForm + `<div class="cards">${items.map(it => {
         const domainBadges = (it.domains || []).filter(Boolean).map(d =>
           `<span class="badge ${d}">${DOMAIN_LABELS[d] || d}</span>`
         ).join("");
-        const actBadge = `<span class="badge ai-agents">${actionLabels[it.action_type] || "📋 دليل عملي"}</span>`;
+        const actBadge = `<span class="badge ai-agents">${actionLabels[it.action_type] || "📋 دليل تطبيق"}</span>`;
+        const curStatus = it.status || "idea";
+        const stInfo = statusLabels[curStatus] || statusLabels.idea;
+        const prog = extractPlaybookProgress(it.body);
+        const pct = prog.total ? Math.round((prog.done / prog.total) * 100) : 0;
+        const progressHtml = prog.total ? `
+          <div style="margin-bottom:10px;padding:8px 10px;background:var(--surface-2);border-radius:8px;">
+            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:var(--muted);margin-bottom:4px;">
+              <span>تقدم التنفيذ</span>
+              <span>${prog.done} / ${prog.total} خطوات (${pct}%)</span>
+            </div>
+            <div style="height:6px;background:var(--border);border-radius:999px;overflow:hidden;">
+              <div style="height:100%;width:${pct}%;background:var(--green);transition:width 0.25s;"></div>
+            </div>
+          </div>
+        ` : "";
+
+        const liveBtns = IS_LIVE ? `
+          <button class="btn btn-sm ${curStatus==="idea"?"btn-primary":""}" onclick="updatePlaybookStatus('${escapeHtml(it.path)}', 'idea')">💡 فكرة</button>
+          <button class="btn btn-sm ${curStatus==="in_progress"?"btn-primary":""}" onclick="updatePlaybookStatus('${escapeHtml(it.path)}', 'in_progress')">⚙️ قيد التنفيذ</button>
+          <button class="btn btn-sm btn-success" onclick="updatePlaybookStatus('${escapeHtml(it.path)}', 'shipped')">✅ مكتمل</button>
+          <button class="btn btn-sm" onclick="promotePlaybookToDraft('${escapeHtml(it.path)}')">✍️ حوّل لمسودة</button>
+        ` : "";
+
         return `
           <article class="card">
             <div class="card-header">
               <h2 class="card-title">${escapeHtml(it.title)}</h2>
               <div class="badges">
                 ${actBadge}
+                <span class="badge ${stInfo.cls}">${stInfo.text}</span>
                 ${domainBadges}
                 ${it.date ? `<span class="badge">📅 ${escapeHtml(it.date)}</span>` : ""}
               </div>
             </div>
-            <div class="md-content">${renderMarkdown(it.body)}</div>
+            ${progressHtml}
+            ${renderPlaybookBodyInteractive(it)}
+            <div class="card-actions">
+              <button class="btn btn-sm btn-primary" onclick="copyPlaybookText('${escapeHtml(it.path)}')">📋 نسخ المخطط</button>
+              <button class="btn btn-sm" onclick="sendPlaybookToCarousel('${escapeHtml(it.path)}')">🎨 لـ Carousel</button>
+              ${liveBtns}
+            </div>
           </article>
         `;
       }).join("")}</div>`;
@@ -2885,6 +3054,64 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       try {
         const res = await apiPost("/api/items/bulk_read", { ids: lastFeedFilteredUnreadIds });
         showToast(`✓ تم تحديد ${res.count || lastFeedFilteredUnreadIds.length} بطاقة كمقروءة!`);
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.pickFeedForPlaybook = function(id) {
+      if (!id) return;
+      const it = (DATA.atomic_items || []).find(a => a.id === id);
+      if (!it) return;
+      const t = document.getElementById("pb-topic");
+      const c = document.getElementById("pb-context");
+      if (t) t.value = it.title || "";
+      if (c) c.value = (it.summary_md || "") + (it.url ? "\nالمصدر: " + it.url : "");
+    };
+    window.generatePlaybookAi = async function(ev) {
+      ev.preventDefault();
+      const action_type = document.getElementById("pb-type").value;
+      const domain = document.getElementById("pb-domain").value;
+      const topic = document.getElementById("pb-topic").value.trim();
+      const context = document.getElementById("pb-context").value.trim();
+      if (!topic) return;
+      playbookGenBusy = true;
+      render();
+      try {
+        const res = await apiPost("/api/playbooks/generate", { action_type, domain, topic, context });
+        showNewPlaybookForm = false;
+        showToast(res.message || "تم إنشاء المخطط بنجاح!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+      finally { playbookGenBusy = false; render(); }
+    };
+    window.updatePlaybookStatus = async function(path, status) {
+      try { await apiPost("/api/playbooks/update", { path, status }); showToast("تم تحديث حالة المشروع!"); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.togglePlaybookTask = async function(path, index, done) {
+      try { await apiPost("/api/playbooks/toggle_task", { path, index, done }); }
+      catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.copyPlaybookText = function(path) {
+      const pb = (DATA.playbooks || []).find(x => x.path === path);
+      if (pb) copyText(`${pb.title}\n\n${pb.body}`, "تم نسخ المخطط بالكامل!");
+    };
+    window.sendPlaybookToCarousel = function(path) {
+      const pb = (DATA.playbooks || []).find(x => x.path === path);
+      if (!pb) return;
+      carouselRawText = `${pb.title}\nملخص عملي من مختبر المشاريع\n---\n${(pb.body || "").slice(0, 600)}`;
+      switchTab("carousel");
+      showToast("تم إرسال المخطط إلى استوديو الـ Carousel!");
+    };
+    window.promotePlaybookToDraft = async function(path) {
+      const pb = (DATA.playbooks || []).find(x => x.path === path);
+      if (!pb) return;
+      try {
+        await apiPost("/api/items/promote", {
+          dest: "draft",
+          title: pb.title,
+          summary: (pb.body || "").slice(0, 800),
+          platform: "linkedin",
+          domain: (pb.domains && pb.domains[0]) || "ai-agents"
+        });
+        showToast("✍️ تم تحويل المخطط إلى مسودة LinkedIn في طابور المراجعة!");
       } catch (e) { showToast("خطأ: " + e.message); }
     };
     window.selectSkillForRunner = function(key) {

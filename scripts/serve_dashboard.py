@@ -1361,6 +1361,111 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "data": data})
                 return
 
+            # --- Action Lab (Playbooks, Projects & Comparisons) ---
+            if req_path == "/api/playbooks/update":
+                with STATE_LOCK:
+                    target = resolve_safe_path(payload.get("path", ""), "playbooks")
+                    meta, body = parse_frontmatter(target.read_text(encoding="utf-8"))
+                    if "status" in payload:
+                        st_val = _clean_str(payload, "status")
+                        if st_val not in ("idea", "in_progress", "shipped", "archived"):
+                            raise ValueError("Invalid playbook status")
+                        meta["status"] = st_val
+                    if "body" in payload:
+                        body = _clean_str(payload, "body")
+                    atomic_write_text(target, serialize_markdown(meta, body))
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            if req_path == "/api/playbooks/toggle_task":
+                task_idx = _parse_nonneg_int(payload.get("index"), "index", 0)
+                done_val = _parse_strict_bool(payload.get("done"), "done")
+                with STATE_LOCK:
+                    target = resolve_safe_path(payload.get("path", ""), "playbooks")
+                    meta, body = parse_frontmatter(target.read_text(encoding="utf-8"))
+                    lines = body.splitlines()
+                    cur_idx = 0
+                    updated = False
+                    for i, ln in enumerate(lines):
+                        m = re.match(r"^(\s*[-*]\s+)\[([ xX])\](\s+.*)$", ln)
+                        if m:
+                            if cur_idx == task_idx:
+                                mark = "x" if done_val else " "
+                                lines[i] = f"{m.group(1)}[{mark}]{m.group(3)}"
+                                updated = True
+                                break
+                            cur_idx += 1
+                    if not updated:
+                        raise ValueError("لم يتم العثور على الخطوة المطلوبة")
+                    atomic_write_text(target, serialize_markdown(meta, "\n".join(lines)))
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "data": data})
+                return
+
+            if req_path == "/api/playbooks/generate":
+                action_type = (_clean_str(payload, "action_type", "project") or "project").lower()
+                if action_type not in ("project", "comparison", "playbook"):
+                    action_type = "project"
+                topic = _clean_str(payload, "topic")
+                context = _clean_str(payload, "context")
+                domain = _clean_str(payload, "domain", "ai-agents") or "ai-agents"
+                if domain not in ("ai-agents", "research-nursing", "automation"):
+                    domain = "ai-agents"
+                if not topic:
+                    raise ValueError("يرجى كتابة فكرة المشروع أو موضوع المقارنة.")
+
+                type_instr = {
+                    "project": (
+                        "صمّم مخطط مشروع عملي جاهز للتنفيذ (Blueprint) بالعامية المصرية المهنية مع الحفاظ على المصطلحات الإنجليزية التقنية.\n"
+                        "لازم يتضمن:\n"
+                        "1. `## 🎯 الهدف والمشكلة اللي بيحلها`\n"
+                        "2. `## 🏗️ المعمارية والأدوات المطلوبة` (نقاط واضحة)\n"
+                        "3. `## ✅ خطة التنفيذ خطوة بخطوة` على شكل Checklist بـ `- [ ]` (من 5 لـ 7 خطوات عملية)\n"
+                        "4. `## 📏 معيار النجاح (Done Looks Like)`"
+                    ),
+                    "comparison": (
+                        "اعمل مقارنة تقنية وعملية دقيقة بالعامية المصرية المهنية مع المصطلحات الإنجليزية.\n"
+                        "لازم تتضمن:\n"
+                        "1. `## ⚖️ جدول المقارنة السريع` (جدول Markdown واضح: المعيار | الخيار الأول | الخيار التاني | التوصية)\n"
+                        "2. `## 🏆 إمتى تختار كل واحد؟`\n"
+                        "3. `## ✅ خطوات التجربة العملية` على شكل Checklist بـ `- [ ]` (4-5 خطوات)"
+                    ),
+                    "playbook": (
+                        "اكتب دليل تطبيق عملي (Playbook) بالعامية المصرية المهنية مع المصطلحات الإنجليزية.\n"
+                        "لازم يتضمن:\n"
+                        "1. `## 💡 ليه الـ Workflow ده مهم؟`\n"
+                        "2. `## ✅ خطوات التطبيق` على شكل Checklist بـ `- [ ]` (5-7 خطوات مرتبة)\n"
+                        "3. `## ⚠️ أخطاء شائعة تتجنبها`"
+                    ),
+                }[action_type]
+
+                prompt = (
+                    f"{type_instr}\n"
+                    "ممنوع مقدمات الـ AI المعلبة (زي 'بالتأكيد' أو 'إليك'). ابدأ بالعنوان أو القسم الأول مباشرة.\n\n"
+                    f"الموضوع: {topic}\n"
+                    + (f"سياق إضافي:\n{context[:1200]}" if context else "")
+                )
+                body = call_llm(prompt)
+                body = re.sub(r"^(بالتأكيد[^\n]*\n+|طبعاً[^\n]*\n+|إليك[^\n]*\n+)+", "", body.strip()).strip()
+                today = datetime.now().strftime("%Y-%m-%d")
+                stamp = datetime.now().strftime("%H%M%S")
+                slug = re.sub(r"[^a-z0-9]+", "-", topic.lower()).strip("-")[:26] or action_type
+                prefix_ar = {"project": "🚀 مشروع:", "comparison": "⚖️ مقارنة:", "playbook": "📋 دليل:"}[action_type]
+                meta = {
+                    "title": f"{prefix_ar} {topic[:75]}",
+                    "date": today,
+                    "action_type": action_type,
+                    "status": "idea",
+                    "domains": [domain],
+                }
+                with STATE_LOCK:
+                    target = _unique_md_path(ROOT / "playbooks", f"{today}-{action_type}-{slug}-{stamp}")
+                    atomic_write_text(target, serialize_markdown(meta, body))
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "تم إنشاء المخطط وإضافته لمختبر المشاريع بنجاح!", "data": data})
+                return
+
             # --- Proposals ---
             if req_path == "/api/proposals/action":
                 with STATE_LOCK:
