@@ -2,7 +2,7 @@
 
 A **zero-dependency, local-first Python Command Center** for monitoring multi-source intelligence (**X/Twitter, LinkedIn + Inbox, PubMed/EuropePMC, arXiv, GitHub, Hacker News, Engineering Blogs**), drafting human-in-the-loop content, managing AI Agent Skills, exporting LinkedIn Carousels, and resolving academic citations (`APA 7th` + `BibTeX` + Open-Access `PDF`).
 
-- **Zero external Python dependencies** (Python 3.10+ standard library only).
+- **Zero external dependencies for core `scripts/`** (Python 3.10+ standard library only). Optional `agents/` pipeline & MCP server use `requirements.txt` (`langgraph`, `mcp`, `httpx`).
 - **100% Local-First & Private**: Your API keys, DMs, drafts, and notes stay on your machine (`.gitignore` excludes all personal data).
 - **Human-in-the-Loop by Design**: Never auto-posts tweets, LinkedIn comments, or DMs.
 
@@ -17,6 +17,8 @@ A **zero-dependency, local-first Python Command Center** for monitoring multi-so
 6. **🛠️ Action Lab & Weekly Trend Radar**: Structured project blueprints, tool comparison tables, and step-by-step playbooks.
 7. **🧩 Skills Manager**: Inspect, edit, temporarily disable, or safely delete AI Agent `SKILL.md` files (with trash & restore).
 8. **🤖 Live AI & Mobile Alerts**: Built-in settings panel for **Gemini API** or local **Ollama / KLLM**, **Telegram Bot / Email** notifications, and daily Windows Task Scheduler (`scripts/setup_schedule.ps1`).
+9. **⚛️ Modern React + Vite UI (v7.0)**: Clean 5-section RTL dark/light SPA (`web/`), built automatically into `dashboard/` by `Start-Manager.bat`, featuring **Top 5 Signal Funnel (`0–100`)**, **`Ctrl+K` Global Search** (`/api/search`), **Decision Tracker** (`/api/decisions`), **Activity & Archive Log**, and **In-App Schedule Time Picker** (`/api/schedule/set`).
+10. **🎬 URL & Reels Analyzer (Optional)**: Paste any article, X/LinkedIn post (with optional comments paste fallback), **YouTube Shorts**, **Facebook Reel**, or **Instagram Reel** URL to extract captions/comments/audio (via local `yt-dlp` + `ffmpeg` + Gemini transcription fallback) and produce a structured 4-section analysis with 1-click funnel buttons.
 
 ---
 
@@ -42,6 +44,7 @@ A **zero-dependency, local-first Python Command Center** for monitoring multi-so
         "command": "path/to/.venv/Scripts/python.exe",
         "args": ["path/to/agents/mcp_server.py"]
       }
+      // On macOS / Linux, use: "path/to/.venv/bin/python"
     }
   }
   ```

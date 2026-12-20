@@ -22,8 +22,10 @@ skill-proposals/
 papers/
 carousels/
 
-# Built static dashboard (inlines personal data from the folders above)
-dashboard/index.html
+# Built React/static dashboard (contains or serves runtime workspace data)
+dashboard/
+web/node_modules/
+web/dist/
 
 # Personal account configs (tracked templates live in config/*.example.*)
 config/accounts.json

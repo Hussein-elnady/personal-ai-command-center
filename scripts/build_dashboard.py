@@ -450,6 +450,7 @@ def load_markdown_folder(folder: Path, default_domain: str = "") -> list[dict[st
                 "body": body.strip(),
             }
         )
+    items.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("path") or "")), reverse=True)
     return items
 
 
@@ -492,9 +493,11 @@ def load_seen_urls_count() -> int:
     if not seen_path.exists():
         return 0
     try:
-        loaded = json.loads(seen_path.read_text(encoding="utf-8"))
+        loaded = json.loads(seen_path.read_text(encoding="utf-8-sig"))
         if isinstance(loaded, dict) and isinstance(loaded.get("urls"), list):
             return len(loaded["urls"])
+        if isinstance(loaded, list):
+            return len(loaded)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         pass
     return 0
@@ -672,7 +675,7 @@ def _filter_muted_atomic_items(
                 handles.append(h)
     if not handles:
         return items
-    patterns = [re.compile(rf"(?:^|[^a-z0-9_])(?:@|/(?:in/)?){re.escape(h)}(?:$|[^a-z0-9_])", re.IGNORECASE) for h in handles]
+    patterns = [re.compile(rf"(?:(?:^|[^a-z0-9_])@|/(?:in/)?){re.escape(h)}(?:$|[^a-z0-9_])", re.IGNORECASE) for h in handles]
     out: list[dict[str, Any]] = []
     for it in items:
         hay = f"{it.get('title', '')}\n{it.get('url', '')}\n{it.get('summary_md', '')}"
@@ -725,6 +728,12 @@ def collect_data() -> dict[str, Any]:
         if isinstance(d, dict) and isinstance(d.get("accounts"), list)
     )
 
+    try:
+        import ingestion_ledger
+        ledger_summary = ingestion_ledger.get_ledger_summary()
+    except Exception:
+        ledger_summary = {"total": 0, "processed": 0, "retry_pending": 0, "quarantined": 0, "discovered": 0, "sources": []}
+
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "accounts_config": accounts_cfg,
@@ -734,6 +743,7 @@ def collect_data() -> dict[str, Any]:
         "skill_usage": skill_usage,
         "growth_metrics": growth_metrics,
         "papers": papers,
+        "ledger_summary": ledger_summary,
         "stats": {
             "digests": len(digests),
             "atomic_unread": sum(1 for a in atomic_items if not a.get("read")),
@@ -1293,7 +1303,52 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function safeHref(url) {
+      const raw = String(url || "").trim();
+      if (!raw || /[\s\x00-\x1f\x7f"'<>`]/.test(raw)) return "";
+      if (/^https?:\/\/[^/\s]+/i.test(raw)) return raw;
+      return "";
+    }
+
+    function jsStr(str) {
+      return escapeHtml(
+        String(str || "")
+          .replace(/\\/g, "\\\\")
+          .replace(/'/g, "\\'")
+          .replace(/\r/g, "\\r")
+          .replace(/\n/g, "\\n")
+          .replace(/\u2028/g, "\\u2028")
+          .replace(/\u2029/g, "\\u2029")
+      );
+    }
+
+    function renderInline(md) {
+      if (!md) return "";
+      const codePlaceholders = [];
+      let text = escapeHtml(md);
+      text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+        const idx = codePlaceholders.length;
+        codePlaceholders.push(`<code>${code}</code>`);
+        return `\x00INLINECODE${idx}\x00`;
+      });
+      const linkPlaceholders = [];
+      text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawUrl) => {
+        const unescapedUrl = rawUrl.replace(/&amp;/g, "&");
+        const clean = safeHref(unescapedUrl);
+        if (!clean) return label;
+        const idx = linkPlaceholders.length;
+        linkPlaceholders.push(`<a href="${escapeHtml(clean)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+        return `\x00INLINELINK${idx}\x00`;
+      });
+      text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      text = text.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      text = text.replace(/\x00INLINELINK(\d+)\x00/g, (_, i) => linkPlaceholders[Number(i)] || "");
+      text = text.replace(/\x00INLINECODE(\d+)\x00/g, (_, i) => codePlaceholders[Number(i)] || "");
+      return text;
     }
 
     function platformBadge(p) {
@@ -1334,12 +1389,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function renderMarkdown(md) {
       if (!md) return "";
+      const codePlaceholders = [];
       let text = escapeHtml(md);
-      text = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => `<pre><code>${code}</code></pre>`);
-      text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-      text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+      text = text.replace(/```(\w*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codePlaceholders.length;
+        codePlaceholders.push(`<pre><code>${code}</code></pre>`);
+        return `\x00CODEBLOCK${idx}\x00`;
+      });
+      text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+        const idx = codePlaceholders.length;
+        codePlaceholders.push(`<code>${code}</code>`);
+        return `\x00CODEBLOCK${idx}\x00`;
+      });
+      text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawUrl) => {
+        const unescapedUrl = rawUrl.replace(/&amp;/g, "&");
+        const clean = safeHref(unescapedUrl);
+        if (!clean) return label;
+        return `<a href="${escapeHtml(clean)}" target="_blank" rel="noopener">${label}</a>`;
+      });
       text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
       text = text.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      text = text.replace(/\x00CODEBLOCK(\d+)\x00/g, (_, i) => codePlaceholders[Number(i)] || "");
 
       const lines = text.split(/\r?\n/);
       let out = [];
@@ -1406,15 +1476,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return out.join("\n");
     }
 
+    let _toastTimer = null;
     function showToast(msg) {
       const el = document.getElementById("toast");
       el.textContent = msg;
       el.classList.add("show");
-      setTimeout(() => el.classList.remove("show"), 2200);
+      if (_toastTimer) clearTimeout(_toastTimer);
+      _toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
     }
 
     function copyText(txt, msg = "تم النسخ للحافظة!") {
-      navigator.clipboard.writeText(txt).then(() => showToast(msg));
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => showToast(msg)).catch(() => showToast("تعذر النسخ للحافظة."));
+      } else {
+        showToast("الحافظة غير متاحة.");
+      }
     }
 
     async function apiPost(url, payload) {
@@ -1557,6 +1633,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       `;
 
+      // Pipeline Health Banner (shown when any source failed/rate-limited or items await retry/quarantine)
+      const ledgerSum = DATA.ledger_summary || { sources: [], retry_pending: 0, quarantined: 0 };
+      const unhealthySources = (ledgerSum.sources || []).filter(src => src.status === "error" || src.status === "rate_limited");
+      let healthBanner = "";
+      if (unhealthySources.length || (ledgerSum.retry_pending || 0) > 0 || (ledgerSum.quarantined || 0) > 0) {
+        const srcRows = unhealthySources.map(src => `
+          <div class="account-item">
+            <span><strong>⚠️ ${escapeHtml(src.source_channel)}</strong> — ${escapeHtml(src.status)}${src.error_message ? `: ${escapeHtml(src.error_message)}` : ""}</span>
+            <span class="badge discarded">${escapeHtml(src.recorded_at || "")}</span>
+          </div>
+        `).join("");
+        healthBanner = `
+          <div class="card" style="margin-bottom:16px;border-color:rgba(239,68,68,0.5);">
+            <div class="card-header">
+              <h3 class="card-title">🩺 صحة مسار الرصد (Pipeline Health)</h3>
+              <div class="badges">
+                ${(ledgerSum.retry_pending || 0) > 0 ? `<span class="badge pending">إعادة محاولة: ${ledgerSum.retry_pending}</span>` : ""}
+                ${(ledgerSum.quarantined || 0) > 0 ? `<span class="badge discarded">معزول: ${ledgerSum.quarantined}</span>` : ""}
+              </div>
+            </div>
+            ${srcRows || `<p style="color:var(--muted);font-size:0.86rem;">توجد عناصر بانتظار إعادة المعالجة في سجل الاستيعاب (Ingestion Ledger).</p>`}
+          </div>
+        `;
+      }
+
       // Conditional Attention Banner (only shown if Inbox alerts OR Pending Skill Proposals exist)
       let attentionBanner = "";
       if (openInbox.length || pendingProposals.length) {
@@ -1567,8 +1668,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <span class="badge discarded" style="margin-inline-start:6px;">${it.priority === "high" ? "عاجل" : "رسالة"}</span>
             </div>
             <div style="display:flex;gap:6px;">
-              ${it.source ? `<a href="${escapeHtml(it.source)}" target="_blank" class="btn btn-sm btn-primary">فتح ↗</a>` : ""}
-              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateInboxStatus('${escapeHtml(it.path)}', 'done')">✅ تم</button>` : ""}
+              ${safeHref(it.source) ? `<a href="${escapeHtml(safeHref(it.source))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">فتح ↗</a>` : ""}
+              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateInboxStatus('${jsStr(it.path)}', 'done')">✅ تم</button>` : ""}
             </div>
           </div>
         `).join("");
@@ -1581,7 +1682,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <div style="display:flex;gap:6px;">
               <button class="btn btn-sm" onclick="switchTab('proposals')">مراجعة</button>
-              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${escapeHtml(p.path)}', 'approve')">⚡ اعتماد وتثبيت</button>` : ""}
+              ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${jsStr(p.path)}', 'approve')">⚡ اعتماد وتثبيت</button>` : ""}
             </div>
           </div>
         `).join("");
@@ -1614,7 +1715,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   <button class="btn btn-sm" onclick="toggleItemState('${it.id}', 'read', true)">✓ مقروء</button>
                   <button class="btn btn-sm" onclick="promoteItem('${it.id}', 'draft')">✍️ لمسودة</button>
                 ` : ""}
-                ${it.url ? `<a href="${escapeHtml(it.url)}" target="_blank" class="btn btn-sm btn-primary">المصدر ↗</a>` : ""}
+                ${safeHref(it.url) ? `<a href="${escapeHtml(safeHref(it.url))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">المصدر ↗</a>` : ""}
               </div>
             </div>
           `).join("") : `<p style="color:var(--muted);">ممتاز! قرأت كل البطاقات الجديدة 🎉</p>`}
@@ -1645,9 +1746,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <div class="badges"><span class="badge" style="background:${lane.accent}22;color:${lane.accent};border-color:${lane.accent}55;">${lane.badge}</span>${charCountBadge(it)}</div>
               </div>
               <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
-                <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${escapeHtml(it.path)}')">📋 نسخ وفتح المصدر ↗</button>
-                <button class="btn btn-sm" onclick="sendToCarouselByPath('${escapeHtml(it.path)}')">🎨 Carousel</button>
-                ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>` : ""}
+                <button class="btn btn-sm btn-primary" onclick="copyAndOpenByPath('${jsStr(it.path)}')">📋 نسخ وفتح المصدر ↗</button>
+                <button class="btn btn-sm" onclick="sendToCarouselByPath('${jsStr(it.path)}')">🎨 Carousel</button>
+                ${IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="updateDraftStatus('${jsStr(it.path)}', 'posted')">🚀 تم النشر</button>` : ""}
               </div>
             </div>
           `; }).join("") : `<p style="color:var(--muted);">لا توجد مسودات معلّقة حالياً.</p>`}
@@ -1678,7 +1779,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ${starredFeed.length ? starredFeed.map(st => `
             <div class="account-item">
               <span style="font-size:0.85rem;">⭐ ${escapeHtml(st.title)}</span>
-              ${st.url ? `<a href="${escapeHtml(st.url)}" target="_blank" class="btn btn-sm">فتح ↗</a>` : ""}
+              ${safeHref(st.url) ? `<a href="${escapeHtml(safeHref(st.url))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">فتح ↗</a>` : ""}
             </div>
           `).join("") : `
             <div class="account-item" style="flex-direction:column;align-items:flex-start;">
@@ -1706,7 +1807,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </form>
       ` : "";
 
-      return setupWizard + quickBar + kpis + attentionBanner + `<div class="today-grid">${feedPanel}${draftsPanel}</div>` + `<div class="today-grid">${playbooksMini}${starredAndPlanMini}</div>`;
+      return setupWizard + quickBar + kpis + healthBanner + attentionBanner + `<div class="today-grid">${feedPanel}${draftsPanel}</div>` + `<div class="today-grid">${playbooksMini}${starredAndPlanMini}</div>`;
     }
 
     function classifyDraftLane(d) {
@@ -1749,8 +1850,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const variantToggle = (!isEditing && variants.hasVariants) ? `
         <div style="display:flex;gap:6px;margin-bottom:10px;">
-          <button class="btn btn-sm ${curVar === "short" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'short')">⚡ قصير وسريع</button>
-          <button class="btn btn-sm ${curVar === "deep" ? "btn-primary" : ""}" onclick="setDraftVariant('${escapeHtml(it.path)}', 'deep')">🧠 أعمق شوية</button>
+          <button class="btn btn-sm ${curVar === "short" ? "btn-primary" : ""}" onclick="setDraftVariant('${jsStr(it.path)}', 'short')">⚡ قصير وسريع</button>
+          <button class="btn btn-sm ${curVar === "deep" ? "btn-primary" : ""}" onclick="setDraftVariant('${jsStr(it.path)}', 'deep')">🧠 أعمق شوية</button>
         </div>
       ` : "";
 
@@ -1759,20 +1860,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
              <span style="font-size:0.8rem;color:var(--muted);">تعديل النص مباشرة</span>
              <span id="edit-counter-${cardIdx}">${charCountBadge(it, it.body)}</span>
            </div>
-           <textarea id="draft-editor-${cardIdx}" oninput="updateEditCounter(${cardIdx}, '${it.platform || "x"}', '${it.type || ""}')">${escapeHtml(it.body)}</textarea>
+           <textarea id="draft-editor-${cardIdx}" oninput="updateEditCounter(${cardIdx}, '${jsStr(it.platform || "x")}', '${jsStr(it.type || "")}')">${escapeHtml(it.body)}</textarea>
            <div style="margin-top:8px;display:flex;gap:8px;">
-             <button class="btn btn-sm btn-primary" onclick="saveDraftEdit('${escapeHtml(it.path)}', ${cardIdx})">💾 حفظ التعديل</button>
+             <button class="btn btn-sm btn-primary" onclick="saveDraftEdit('${jsStr(it.path)}', ${cardIdx})">💾 حفظ التعديل</button>
              <button class="btn btn-sm" onclick="cancelDraftEdit()">إلغاء</button>
            </div>`
         : `${variantToggle}<div class="md-content">${renderMarkdown(activeText)}</div>`;
 
+      const isPrivateDraft = (it.type === "dm_reply" || it.type === "email_reply" || (it.platform || "") === "gmail" || it.privacy === "private");
       const liveControls = IS_LIVE ? `
-        <button class="btn btn-sm" onclick="startDraftEdit('${escapeHtml(it.path)}')">✏️ تعديل</button>
-        <button class="btn btn-sm" onclick="aiRewriteDraft('${escapeHtml(it.path)}', '${lane.rewriteStyle}')">🪄 أعد الصياغة (عامية مصرية)</button>
-        <button class="btn btn-sm" onclick="sendToCarouselByPath('${escapeHtml(it.path)}')">🎨 لـ Carousel</button>
-        <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'approved')">✅ اعتماد</button>
-        <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'posted')">🚀 تم النشر</button>
-        <button class="btn btn-sm btn-danger" onclick="updateDraftStatus('${escapeHtml(it.path)}', 'discarded')">🗑️ رفض</button>
+        <button class="btn btn-sm" onclick="startDraftEdit('${jsStr(it.path)}')">✏️ تعديل</button>
+        ${isPrivateDraft ? "" : `<button class="btn btn-sm" onclick="aiRewriteDraft('${jsStr(it.path)}', '${jsStr(lane.rewriteStyle)}')">🪄 أعد الصياغة (عامية مصرية)</button>`}
+        ${isPrivateDraft ? "" : `<button class="btn btn-sm" onclick="sendToCarouselByPath('${jsStr(it.path)}')">🎨 لـ Carousel</button>`}
+        <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${jsStr(it.path)}', 'approved')">✅ اعتماد</button>
+        <button class="btn btn-sm btn-success" onclick="updateDraftStatus('${jsStr(it.path)}', 'posted')">🚀 تم النشر</button>
+        <button class="btn btn-sm btn-danger" onclick="updateDraftStatus('${jsStr(it.path)}', 'discarded')">🗑️ رفض</button>
       ` : "";
 
       return `
@@ -1789,8 +1891,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ${contextBox}
           ${bodyHtml}
           <div class="card-actions">
-            <button class="btn btn-sm btn-primary" onclick="openPublishComposer('${escapeHtml(it.path)}')">🚀 افتح نافذة النشر الجاهزة ${variants.hasVariants ? (curVar === "deep" ? "(الأعمق)" : "(القصير)") : ""} ↗</button>
-            <button class="btn btn-sm" onclick="copyByPath('${escapeHtml(it.path)}')">📋 نسخ فقط</button>
+            <button class="btn btn-sm btn-primary" onclick="openPublishComposer('${jsStr(it.path)}')">🚀 افتح نافذة النشر الجاهزة ${variants.hasVariants ? (curVar === "deep" ? "(الأعمق)" : "(القصير)") : ""} ↗</button>
+            <button class="btn btn-sm" onclick="copyByPath('${jsStr(it.path)}')">📋 نسخ فقط</button>
             ${liveControls}
           </div>
         </article>
@@ -1962,8 +2064,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           : `<span class="badge">متوسطة</span>`;
         const statusCls = it.status === "done" ? "done" : (it.status === "archived" ? "discarded" : "pending");
         const liveBtns = IS_LIVE ? `
-          <button class="btn btn-sm btn-success" onclick="updateInboxStatus('${escapeHtml(it.path)}', 'done')">✅ تم التنفيذ</button>
-          <button class="btn btn-sm" onclick="updateInboxStatus('${escapeHtml(it.path)}', 'archived')">📦 أرشفة</button>
+          <button class="btn btn-sm btn-success" onclick="updateInboxStatus('${jsStr(it.path)}', 'done')">✅ تم التنفيذ</button>
+          <button class="btn btn-sm" onclick="updateInboxStatus('${jsStr(it.path)}', 'archived')">📦 أرشفة</button>
         ` : "";
 
         return `
@@ -1979,7 +2081,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <div class="md-content">${renderMarkdown(it.body)}</div>
             <div class="card-actions">
-              ${it.source ? `<a href="${escapeHtml(it.source)}" target="_blank" class="btn btn-sm btn-primary">فتح المحادثة ↗</a>` : ""}
+              ${safeHref(it.source) ? `<a href="${escapeHtml(safeHref(it.source))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">فتح المحادثة ↗</a>` : ""}
               ${liveBtns}
             </div>
           </article>
@@ -2069,7 +2171,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const bodyHtml = isEditing
           ? `<textarea id="skill-editor-${idx}" style="min-height:240px;direction:ltr;text-align:left;font-family:Consolas,monospace;font-size:0.84rem;">${escapeHtml(sk.raw)}</textarea>
              <div style="margin-top:8px;display:flex;gap:8px;">
-               <button class="btn btn-sm btn-primary" onclick="saveSkillEdit('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', ${idx})">💾 حفظ SKILL.md</button>
+               <button class="btn btn-sm btn-primary" onclick="saveSkillEdit('${jsStr(sk.scope)}', '${jsStr(sk.state)}', '${jsStr(sk.name)}', ${idx})">💾 حفظ SKILL.md</button>
                <button class="btn btn-sm" onclick="cancelSkillEdit()">إلغاء</button>
              </div>`
           : `<p style="color:var(--muted);margin-top:0;">${escapeHtml(sk.description || "—")}</p>
@@ -2082,21 +2184,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (IS_LIVE) {
           if (sk.state === "active") {
             liveBtns = `
-              <button class="btn btn-sm btn-success" onclick="selectSkillForRunner('${escapeHtml(key)}')">⚡ جرّبها الآن</button>
-              <button class="btn btn-sm" onclick="startSkillEdit('${escapeHtml(key)}')">✏️ تعديل SKILL.md</button>
-              <button class="btn btn-sm" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'disable')">⏸️ تعطيل مؤقت</button>
-              <button class="btn btn-sm btn-danger" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
+              <button class="btn btn-sm btn-success" onclick="selectSkillForRunner('${jsStr(key)}')">⚡ جرّبها الآن</button>
+              <button class="btn btn-sm" onclick="startSkillEdit('${jsStr(key)}')">✏️ تعديل SKILL.md</button>
+              <button class="btn btn-sm" onclick="skillAction('${jsStr(sk.scope)}', '${jsStr(sk.state)}', '${jsStr(sk.name)}', 'disable')">⏸️ تعطيل مؤقت</button>
+              <button class="btn btn-sm btn-danger" onclick="skillAction('${jsStr(sk.scope)}', '${jsStr(sk.state)}', '${jsStr(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
             `;
           } else if (sk.state === "disabled") {
             liveBtns = `
-              <button class="btn btn-sm btn-success" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'enable')">▶️ إعادة تفعيل</button>
-              <button class="btn btn-sm" onclick="startSkillEdit('${escapeHtml(key)}')">✏️ تعديل</button>
-              <button class="btn btn-sm btn-danger" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
+              <button class="btn btn-sm btn-success" onclick="skillAction('${jsStr(sk.scope)}', '${jsStr(sk.state)}', '${jsStr(sk.name)}', 'enable')">▶️ إعادة تفعيل</button>
+              <button class="btn btn-sm" onclick="startSkillEdit('${jsStr(key)}')">✏️ تعديل</button>
+              <button class="btn btn-sm btn-danger" onclick="skillAction('${jsStr(sk.scope)}', '${jsStr(sk.state)}', '${jsStr(sk.name)}', 'trash')">🗑️ نقل للمهملات</button>
             `;
           } else if (sk.state === "trashed") {
             liveBtns = `
-              <button class="btn btn-sm btn-success" onclick="skillAction('${sk.scope}', '${sk.state}', '${escapeHtml(sk.name)}', 'restore')">♻️ استرجاع وتفعيل</button>
-              <button class="btn btn-sm btn-danger" onclick="purgeSkill('${sk.scope}', '${escapeHtml(sk.name)}')">❌ حذف نهائي</button>
+              <button class="btn btn-sm btn-success" onclick="skillAction('${jsStr(sk.scope)}', '${jsStr(sk.state)}', '${jsStr(sk.name)}', 'restore')">♻️ استرجاع وتفعيل</button>
+              <button class="btn btn-sm btn-danger" onclick="purgeSkill('${jsStr(sk.scope)}', '${jsStr(sk.name)}')">❌ حذف نهائي</button>
             `;
           }
         }
@@ -2109,7 +2211,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             ${bodyHtml}
             <div class="card-actions">
-              <button class="btn btn-sm btn-primary" onclick="copyText('استخدم مهارة ${escapeHtml(sk.name)} لتنفيذ: ', 'تم نسخ أمر الاستدعاء! الصقه في الشات')">📋 نسخ أمر الاستخدام</button>
+              <button class="btn btn-sm btn-primary" onclick="copyText('استخدم مهارة ${jsStr(sk.name)} لتنفيذ: ', 'تم نسخ أمر الاستدعاء! الصقه في الشات')">📋 نسخ أمر الاستخدام</button>
               ${liveBtns}
             </div>
           </article>
@@ -2175,9 +2277,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ? `<span class="badge approved">🛡️ مفحوص أمنياً</span>`
           : `<span class="badge pending">⚠️ لم يُفحص أمنياً</span>`;
         const liveBtns = IS_LIVE && it.status !== "approved"
-          ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${escapeHtml(it.path)}', 'approve')">⚡ اعتماد وتثبيت عالمياً</button>
-             <button class="btn btn-sm btn-danger" onclick="handleProposal('${escapeHtml(it.path)}', 'reject')">❌ رفض</button>`
-          : `<button class="btn btn-sm btn-primary" onclick="copyText('اعتمد مقترح المهارة: ${escapeHtml(it.filename)}', 'تم نسخ أمر الاعتماد!')">📋 نسخ أمر الاعتماد</button>`;
+          ? `<button class="btn btn-sm btn-success" onclick="handleProposal('${jsStr(it.path)}', 'approve')">⚡ اعتماد وتثبيت عالمياً</button>
+             <button class="btn btn-sm btn-danger" onclick="handleProposal('${jsStr(it.path)}', 'reject')">❌ رفض</button>`
+          : `<button class="btn btn-sm btn-primary" onclick="copyText('اعتمد مقترح المهارة: ${jsStr(it.filename)}', 'تم نسخ أمر الاعتماد!')">📋 نسخ أمر الاعتماد</button>`;
+        const safeSrc = safeHref(it.source);
 
         return `
           <article class="card">
@@ -2194,7 +2297,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="md-content">${renderMarkdown(it.body)}</div>
             <div class="card-actions">
               ${liveBtns}
-              ${it.source ? `<a href="${escapeHtml(it.source)}" target="_blank" class="btn btn-sm">المصدر ↗</a>` : ""}
+              ${safeSrc ? `<a href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener" class="btn btn-sm">المصدر ↗</a>` : ""}
             </div>
           </article>
         `;
@@ -2274,7 +2377,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="btn btn-sm btn-primary" onclick="copyText(citationModalData.apa7, 'تم نسخ مرجع APA 7th!')">📋 نسخ APA 7th</button>
             <button class="btn btn-sm" onclick="copyText(citationModalData.bibtex, 'تم نسخ BibTeX!')">📋 نسخ BibTeX</button>
             ${citationModalData.pdf_url && IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="downloadPaperPdf(citationModalData.pdf_url, citationModalData.title)">📥 تحميل PDF إلى papers/</button>` : ""}
-            ${citationModalData.pdf_url ? `<a href="${escapeHtml(citationModalData.pdf_url)}" target="_blank" class="btn btn-sm">فتح PDF ↗</a>` : `<span class="badge">لا يتوفر PDF مفتوح مباشر</span>`}
+            ${safeHref(citationModalData.pdf_url) ? `<a href="${escapeHtml(safeHref(citationModalData.pdf_url))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">فتح PDF ↗</a>` : `<span class="badge">لا يتوفر PDF مفتوح مباشر</span>`}
           </div>
         </div>
       ` : "";
@@ -2289,20 +2392,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         research: base.filter(i => (i.platform || "x") === "research").length,
         tech: base.filter(i => (i.platform || "x") === "tech").length,
         x: base.filter(i => (i.platform || "x") === "x").length,
-        linkedin: base.filter(i => (i.platform || "x") === "linkedin").length
+        linkedin: base.filter(i => (i.platform || "x") === "linkedin").length,
+        gmail: base.filter(i => (i.platform || "x") === "gmail").length,
+        general: base.filter(i => (i.platform || "x") === "general").length
       };
 
-      const todayStr = new Date().toISOString().slice(0, 10);
-      const nowMs = Date.now();
+      const _nowLocal = new Date();
+      const todayStr = `${_nowLocal.getFullYear()}-${String(_nowLocal.getMonth() + 1).padStart(2, "0")}-${String(_nowLocal.getDate()).padStart(2, "0")}`;
+      const todayMidnightMs = new Date(_nowLocal.getFullYear(), _nowLocal.getMonth(), _nowLocal.getDate()).getTime();
       function matchDateRange(dStr) {
         if (feedDateRange === "all") return true;
-        if (!dStr) return false;
-        if (feedDateRange === "today") return dStr === todayStr;
-        const t = Date.parse(dStr + "T00:00:00");
-        if (Number.isNaN(t)) return true;
-        const diffDays = (nowMs - t) / (1000 * 60 * 60 * 24);
-        if (feedDateRange === "48h") return diffDays <= 2.1;
-        if (feedDateRange === "7d") return diffDays <= 7.1;
+        if (!dStr || typeof dStr !== "string") return false;
+        const cleanDate = dStr.trim().slice(0, 10);
+        if (feedDateRange === "today") return cleanDate === todayStr;
+        const m = cleanDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (!m) return false;
+        const t = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+        if (Number.isNaN(t)) return false;
+        const diffDays = (todayMidnightMs - t) / (1000 * 60 * 60 * 24);
+        if (feedDateRange === "48h") return diffDays >= 0 && diffDays <= 2;
+        if (feedDateRange === "7d") return diffDays >= 0 && diffDays <= 7;
         return true;
       }
 
@@ -2315,7 +2424,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       let items = base.filter(it => {
         if (effPlat !== "all" && (it.platform || "x") !== effPlat) return false;
-        if (effDom !== "all" && !(it.domains || [it.domain]).includes(effDom)) return false;
+        const itemDomains = (Array.isArray(it.domains) && it.domains.length) ? it.domains : (it.domain ? [it.domain] : []);
+        if (effDom !== "all" && !itemDomains.includes(effDom)) return false;
         if (!matchDateRange(it.date)) return false;
         const hay = `${it.title} ${it.summary_md} ${it.deep_md} ${it.url}`.toLowerCase();
         if (q && !hay.includes(q)) return false;
@@ -2356,6 +2466,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="btn btn-sm ${feedPlatform==="tech"?"btn-primary":""}" onclick="feedPlatform='tech';render();">💻 GitHub / Tech (${platCounts.tech})</button>
             <button class="btn btn-sm ${feedPlatform==="x"?"btn-primary":""}" onclick="feedPlatform='x';render();">𝕏 X (${platCounts.x})</button>
             <button class="btn btn-sm ${feedPlatform==="linkedin"?"btn-primary":""}" onclick="feedPlatform='linkedin';render();">in LinkedIn (${platCounts.linkedin})</button>
+            <button class="btn btn-sm ${feedPlatform==="gmail"?"btn-primary":""}" onclick="feedPlatform='gmail';render();">📧 Gmail (${platCounts.gmail})</button>
+            <button class="btn btn-sm ${feedPlatform==="general"?"btn-primary":""}" onclick="feedPlatform='general';render();">📝 عام / General (${platCounts.general})</button>
           </div>
 
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
@@ -2416,8 +2528,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <button class="btn btn-sm" onclick="promoteItem('${it.id}', 'knowledge')">🧠 لقاعدة المعرفة</button>
                 <button class="btn btn-sm" onclick="sendItemToCarousel('${it.id}')">🎨 لـ Carousel</button>
               ` : ""}
-              ${citeQuery && IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="resolveCitationByQuery('${escapeHtml(citeQuery)}')">📚 APA 7th & PDF</button>` : ""}
-              ${it.url ? `<a href="${escapeHtml(it.url)}" target="_blank" class="btn btn-sm btn-primary">المصدر ↗</a>` : ""}
+              ${citeQuery && IS_LIVE ? `<button class="btn btn-sm btn-success" onclick="resolveCitationByQuery('${jsStr(citeQuery)}')">📚 APA 7th & PDF</button>` : ""}
+              ${safeHref(it.url) ? `<a href="${escapeHtml(safeHref(it.url))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">المصدر ↗</a>` : ""}
             </div>
           </article>
         `;
@@ -2588,7 +2700,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </div>
                 <div style="display:flex;gap:6px;">
                   <button class="btn btn-sm btn-primary" onclick="loadSavedCarousel(${idx})">📂 فتح</button>
-                  ${IS_LIVE ? `<button class="btn btn-sm btn-danger" onclick="deleteSavedCarousel('${escapeHtml(c.path)}')">🗑️</button>` : ""}
+                  ${IS_LIVE ? `<button class="btn btn-sm btn-danger" onclick="deleteSavedCarousel('${jsStr(c.path)}')">🗑️</button>` : ""}
                 </div>
               </div>
             `).join("")}
@@ -2662,6 +2774,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div><label>التعليقات</label><input id="gp-comments" type="number" value="0" /></div>
           <div><button type="submit" class="btn btn-primary" style="width:100%;">➕ تسجيل منشور</button></div>
         </form>
+        <form class="inline-form" onsubmit="logGrowthSnapshot(event)" style="margin-top:8px;">
+          <div><label>المنصة (Snapshot)</label><select id="gs-platform"><option value="x">𝕏 X</option><option value="linkedin">in LinkedIn</option></select></div>
+          <div><label>عدد المتابعين (Followers)</label><input id="gs-followers" name="followers" type="number" min="0" placeholder="مثلاً: 1500" required /></div>
+          <div><button type="submit" class="btn btn-success" style="width:100%;">📈 تحديث لقطة المتابعين (Snapshot)</button></div>
+        </form>
       ` : "";
 
       const postsTable = (gm.posts || []).length ? `
@@ -2671,7 +2788,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <table class="md-table">
               <thead><tr><th>التاريخ</th><th>المنصة</th><th>المنشور</th><th>👁️ مشاهدات</th><th>❤️ إعجابات</th><th>💬 تعليقات</th></tr></thead>
               <tbody>
-                ${gm.posts.map(p => `<tr><td>${escapeHtml(p.date)}</td><td>${platformBadge(p.platform)}</td><td>${p.url ? `<a href="${escapeHtml(p.url)}" target="_blank">${escapeHtml(p.title)}</a>` : escapeHtml(p.title)}</td><td>${p.views}</td><td>${p.likes}</td><td>${p.comments}</td></tr>`).join("")}
+                ${gm.posts.map(p => `<tr><td>${escapeHtml(p.date)}</td><td>${platformBadge(p.platform)}</td><td>${safeHref(p.url) ? `<a href="${escapeHtml(safeHref(p.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(p.title)}</a>` : escapeHtml(p.title)}</td><td>${p.views}</td><td>${p.likes}</td><td>${p.comments}</td></tr>`).join("")}
               </tbody>
             </table>
           </div>
@@ -2713,11 +2830,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div><label style="font-size:0.8rem;color:var(--muted);">Gemini API Key ${s.has_gemini_api_key ? "✅ (محفوظ)" : ""}</label><input id="set-gemini-key" class="input" style="width:100%;" value="${escapeHtml(s.gemini_api_key || "")}" placeholder="AIza..." /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Gemini Model</label><input id="set-gemini-model" class="input" style="width:100%;" value="${escapeHtml(s.gemini_model || "gemini-2.5-flash")}" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Local Base URL (Ollama / KLLM)</label><input id="set-local-url" class="input" style="width:100%;" value="${escapeHtml(s.local_base_url || "http://127.0.0.1:11434/v1")}" /></div>
+              <div><label style="font-size:0.8rem;color:var(--muted);">Local API Key (<code>local_api_key</code>) ${s.has_local_api_key ? "✅ (محفوظ)" : ""}</label><input id="set-local-api-key" name="local_api_key" class="input" style="width:100%;" value="${escapeHtml(s.local_api_key || "")}" placeholder="ollama" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Local Model Name</label><input id="set-local-model" class="input" style="width:100%;" value="${escapeHtml(s.local_model || "qwen2.5:14b")}" /></div>
               <hr style="border:none;border-top:1px solid var(--border);" />
               <h3 class="card-title" style="margin:0;">📲 إشعارات الموبايل وقراءة البريد (Telegram & Gmail IMAP/SMTP)</h3>
               <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Bot Token ${s.has_telegram_bot_token ? "✅" : ""}</label><input id="set-tg-token" class="input" style="width:100%;" value="${escapeHtml(s.telegram_bot_token || "")}" placeholder="123456:ABC-DEF..." /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Telegram Chat ID</label><input id="set-tg-chat" class="input" style="width:100%;" value="${escapeHtml(s.telegram_chat_id || "")}" placeholder="123456789" /></div>
+              <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;">
+                <div><label style="font-size:0.8rem;color:var(--muted);">SMTP Host (<code>smtp_host</code>)</label><input id="set-smtp-host" name="smtp_host" class="input" style="width:100%;" value="${escapeHtml(s.smtp_host || "smtp.gmail.com")}" placeholder="smtp.gmail.com" /></div>
+                <div><label style="font-size:0.8rem;color:var(--muted);">SMTP Port (<code>smtp_port</code>)</label><input id="set-smtp-port" name="smtp_port" type="number" min="1" max="65535" class="input" style="width:100%;" value="${escapeHtml(String(s.smtp_port || 587))}" placeholder="587" /></div>
+              </div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Gmail Address (للإرسال وقراءة الوارد)</label><input id="set-smtp-user" class="input" style="width:100%;" value="${escapeHtml(s.smtp_user || "")}" placeholder="yourname@gmail.com" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">Gmail App Password ${s.has_smtp_password ? "✅ (محفوظ)" : "(16 حرف من Google App Passwords)"}</label><input id="set-smtp-pass" class="input" style="width:100%;" value="${escapeHtml(s.smtp_password || "")}" placeholder="xxxx xxxx xxxx xxxx" /></div>
               <div><label style="font-size:0.8rem;color:var(--muted);">البريد المستلم (Email To — اختياري)</label><input id="set-email-to" class="input" style="width:100%;" value="${escapeHtml(s.email_to || "")}" placeholder="you@gmail.com" /></div>
@@ -2745,10 +2867,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             <div class="card">
               <h3 class="card-title" style="margin-bottom:8px;">🔄 التشغيل الذاتي والجدولة اليومية</h3>
-              <p style="font-size:0.86rem;color:var(--muted);">يمكنك سحب أحدث الأبحاث ومشاريع GitHub فوراً، أو تفعيل مهمة Windows المجدولة لتعمل تلقائياً كل يوم الساعة 8:00 صباحاً وترسل لك الملخص على Telegram.</p>
+              <p style="font-size:0.86rem;color:var(--muted);">يمكنك تغيير موعد السحب اليومي مباشرةً من هنا ليتم تحديث <strong>Antigravity Automation</strong> وشبكة أمان <strong>Windows Task Scheduler (StartWhenAvailable)</strong> معًا.</p>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;padding:10px;border-radius:10px;background:rgba(148,163,184,0.08);border:1px solid var(--border);">
+                <label for="sched-time-input" style="font-size:0.84rem;font-weight:600;">⏰ وقت السحب اليومي:</label>
+                <input type="time" id="sched-time-input" class="input" style="width:130px;direction:ltr;" value="09:00" />
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--muted);cursor:pointer;">
+                  <input type="checkbox" id="sched-update-win" checked />
+                  تحديث Windows (يعمل فور فتح اللاب)
+                </label>
+                ${IS_LIVE ? `<button type="button" class="btn btn-primary btn-sm" onclick="saveScheduleTime()">💾 حفظ وتطبيق الوقت</button>` : `<span class="badge">افتح عبر Start-Manager.bat للتعديل</span>`}
+              </div>
+              <div id="sched-status-line" style="font-size:0.78rem;color:var(--muted);margin-top:6px;">التوقيت الافتراضي: <strong>09:00</strong> بتوقيت <code>Africa/Cairo</code></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
                 ${IS_LIVE ? `<button class="btn btn-primary" onclick="syncExternalNow()">🔄 اسحب الأبحاث والكود الآن</button>` : ""}
-                <button class="btn" onclick="copyText('powershell -ExecutionPolicy Bypass -File d:\\\\manager\\\\scripts\\\\setup_schedule.ps1', 'تم نسخ أمر تفعيل الجدولة اليومية!')">📋 نسخ أمر جدولة Windows 8:00 AM</button>
+                <button class="btn" onclick="copyText('powershell -ExecutionPolicy Bypass -File d:\\\\manager\\\\scripts\\\\set_intel_time.ps1 -Time &quot;' + ((document.getElementById('sched-time-input')||{}).value || '09:00') + '&quot;', 'تم نسخ أمر تعديل الوقت!')">📋 نسخ أمر PowerShell</button>
               </div>
             </div>
 
@@ -2791,7 +2923,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const curIdx = taskIdx++;
           htmlParts.push(`
             <label style="display:flex;align-items:flex-start;gap:8px;padding:6px 10px;margin:4px 0;background:var(--surface-2);border-radius:8px;cursor:pointer;${checked ? "opacity:0.65;text-decoration:line-through;" : ""}">
-              <input type="checkbox" ${checked ? "checked" : ""} ${IS_LIVE ? "" : "disabled"} onchange="togglePlaybookTask('${escapeHtml(pb.path)}', ${curIdx}, this.checked)" style="margin-top:4px;accent-color:var(--green);" />
+              <input type="checkbox" ${checked ? "checked" : ""} ${IS_LIVE ? "" : "disabled"} onchange="togglePlaybookTask('${jsStr(pb.path)}', ${curIdx}, this.checked)" style="margin-top:4px;accent-color:var(--green);" />
               <span style="font-size:0.88rem;line-height:1.5;">${renderInline(m[2])}</span>
             </label>
           `);
@@ -2926,10 +3058,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         ` : "";
 
         const liveBtns = IS_LIVE ? `
-          <button class="btn btn-sm ${curStatus==="idea"?"btn-primary":""}" onclick="updatePlaybookStatus('${escapeHtml(it.path)}', 'idea')">💡 فكرة</button>
-          <button class="btn btn-sm ${curStatus==="in_progress"?"btn-primary":""}" onclick="updatePlaybookStatus('${escapeHtml(it.path)}', 'in_progress')">⚙️ قيد التنفيذ</button>
-          <button class="btn btn-sm btn-success" onclick="updatePlaybookStatus('${escapeHtml(it.path)}', 'shipped')">✅ مكتمل</button>
-          <button class="btn btn-sm" onclick="promotePlaybookToDraft('${escapeHtml(it.path)}')">✍️ حوّل لمسودة</button>
+          <button class="btn btn-sm ${curStatus==="idea"?"btn-primary":""}" onclick="updatePlaybookStatus('${jsStr(it.path)}', 'idea')">💡 فكرة</button>
+          <button class="btn btn-sm ${curStatus==="in_progress"?"btn-primary":""}" onclick="updatePlaybookStatus('${jsStr(it.path)}', 'in_progress')">⚙️ قيد التنفيذ</button>
+          <button class="btn btn-sm btn-success" onclick="updatePlaybookStatus('${jsStr(it.path)}', 'shipped')">✅ مكتمل</button>
+          <button class="btn btn-sm" onclick="promotePlaybookToDraft('${jsStr(it.path)}')">✍️ حوّل لمسودة</button>
         ` : "";
 
         return `
@@ -2946,8 +3078,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             ${progressHtml}
             ${renderPlaybookBodyInteractive(it)}
             <div class="card-actions">
-              <button class="btn btn-sm btn-primary" onclick="copyPlaybookText('${escapeHtml(it.path)}')">📋 نسخ المخطط</button>
-              <button class="btn btn-sm" onclick="sendPlaybookToCarousel('${escapeHtml(it.path)}')">🎨 لـ Carousel</button>
+              <button class="btn btn-sm btn-primary" onclick="copyPlaybookText('${jsStr(it.path)}')">📋 نسخ المخطط</button>
+              <button class="btn btn-sm" onclick="sendPlaybookToCarousel('${jsStr(it.path)}')">🎨 لـ Carousel</button>
               ${liveBtns}
             </div>
           </article>
@@ -3019,7 +3151,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <div style="display:flex;align-items:center;gap:6px;">
               <span class="badge">${escapeHtml(a.priority || "medium")}</span>
-              ${IS_LIVE ? `<button class="btn btn-sm btn-danger" onclick="removeAccount('${key}', '${escapeHtml(a.handle)}')">✕</button>` : ""}
+              ${IS_LIVE ? `<button class="btn btn-sm btn-danger" onclick="removeAccount('${jsStr(key)}', '${jsStr(a.handle)}')">✕</button>` : ""}
             </div>
           </div>
         `).join("") || `<p style="color:var(--muted);font-size:0.85rem;">لا توجد حسابات بعد.</p>`;
@@ -3045,7 +3177,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <span class="handle">${escapeHtml(m.handle)}</span>
                 <div style="font-size:0.8rem;color:var(--muted);">${escapeHtml(m.reason || "")}</div>
               </div>
-              ${IS_LIVE ? `<button class="btn btn-sm" onclick="removeMuted('${escapeHtml(m.handle)}')">إلغاء الكتم</button>` : ""}
+              ${IS_LIVE ? `<button class="btn btn-sm" onclick="removeMuted('${jsStr(m.handle)}')">إلغاء الكتم</button>` : ""}
             </div>
           `).join("") || `<p style="color:var(--muted);">لا توجد حسابات مكتومة.</p>`}
         </div>
@@ -3059,7 +3191,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const accs = (cfg.accounts || []).map(a => `
             <div class="account-item">
               <div>
-                <a class="handle" href="${escapeHtml(a.url || "https://www.linkedin.com")}" target="_blank">${escapeHtml(a.handle)}</a>
+                <a class="handle" href="${escapeHtml(safeHref(a.url) || "https://www.linkedin.com")}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.handle)}</a>
                 <div style="font-size:0.8rem;color:var(--muted);">${escapeHtml(a.note || "")}</div>
               </div>
               <span class="badge">${escapeHtml(a.priority || "medium")}</span>
@@ -3093,7 +3225,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       else if (activeTab === "playbooks") content.innerHTML = renderPlaybooks();
       else if (activeTab === "carousel") content.innerHTML = renderCarouselStudio();
       else if (activeTab === "growth") content.innerHTML = renderGrowth();
-      else if (activeTab === "settings") content.innerHTML = renderSettings();
+      else if (activeTab === "settings") { content.innerHTML = renderSettings(); if (IS_LIVE && window.loadScheduleTime) window.loadScheduleTime(); }
       else if (activeTab === "weekly") content.innerHTML = renderGenericList(DATA.weekly || [], "لا يوجد رادار أسبوعي بعد.");
       else if (activeTab === "inbox") content.innerHTML = renderInbox();
       else if (activeTab === "drafts") content.innerHTML = renderDrafts();
@@ -3116,7 +3248,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const d = findDraftByPath(path);
       if (!d) return;
       copyText(getActiveDraftText(d), "تم نسخ النص وفتح المصدر!");
-      if (d.source) window.open(d.source, "_blank", "noopener");
+      const safeSrc = safeHref(d.source);
+      if (safeSrc) window.open(safeSrc, "_blank", "noopener,noreferrer");
     };
     window.setDraftStatusTab = function(st) { draftStatusTab = st; editingDraftPath = null; render(); };
     window.setDraftLaneTab = function(lane) { draftLaneTab = lane; editingDraftPath = null; render(); };
@@ -3187,19 +3320,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
+      const safeSrc = safeHref(src);
       if (plat === "linkedin") {
-        if ((typ === "comment" || typ === "reply" || typ === "dm_reply") && src) {
+        if ((typ === "comment" || typ === "reply" || typ === "dm_reply") && safeSrc) {
           copyText(text, "تم نسخ التعليق وفتح منشور LinkedIn — اعمل Ctrl+V مباشرة!");
-          window.open(src, "_blank", "noopener");
+          window.open(safeSrc, "_blank", "noopener,noreferrer");
           return;
         }
         copyText(text, "تم نسخ المنشور وفتح نافذة النشر في LinkedIn — اعمل Ctrl+V مباشرة!");
-        window.open("https://www.linkedin.com/feed/?shareActive=true", "_blank", "noopener");
+        window.open("https://www.linkedin.com/feed/?shareActive=true", "_blank", "noopener,noreferrer");
         return;
       }
 
       copyText(text, "تم نسخ النص!");
-      if (src) window.open(src, "_blank", "noopener");
+      if (safeSrc) window.open(safeSrc, "_blank", "noopener,noreferrer");
     };
     window.resetSmartFeedFilters = function() {
       feedPlatform = "all";
@@ -3359,9 +3493,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       catch (e) { showToast("خطأ: " + e.message); }
     };
     window.saveDraftEdit = async function(path, idx) {
-      const body = document.getElementById(`draft-editor-${idx}`).value;
-      editingDraftPath = null;
-      try { await apiPost("/api/drafts/update", { path, body }); showToast("💾 تم حفظ التعديل وتعلّم أسلوبك في ذاكرة الأسلوب!"); }
+      const editorEl = document.getElementById(`draft-editor-${idx}`);
+      const d = findDraftByPath(path);
+      const body = editorEl ? editorEl.value : (d ? d.body : "");
+      try {
+        await apiPost("/api/drafts/update", { path, body });
+        editingDraftPath = null;
+        showToast("💾 تم حفظ التعديل وتعلّم أسلوبك في ذاكرة الأسلوب!");
+      }
       catch (e) { showToast("خطأ: " + e.message); }
     };
     window.updateDraftStatus = async function(path, status) {
@@ -3511,6 +3650,48 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } catch (e) { showToast("خطأ IMAP: " + e.message); }
     };
 
+    window.loadScheduleTime = async function() {
+      if (!IS_LIVE) return;
+      try {
+        const resp = await fetch("/api/schedule/get", { credentials: "same-origin" });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const inp = document.getElementById("sched-time-input");
+        const st = document.getElementById("sched-status-line");
+        if (inp && data.time) inp.value = data.time;
+        if (st && data.time) {
+          st.innerHTML = `الموعد الحالي: <strong>${escapeHtml(data.time)}</strong> (${escapeHtml(data.timezone || "Africa/Cairo")}) — ${data.antigravity_found ? "Antigravity ✅" : "Antigravity غير موجود ⚠️"}`;
+        }
+      } catch (_e) {}
+    };
+
+    window.saveScheduleTime = async function() {
+      const inp = document.getElementById("sched-time-input");
+      const winChk = document.getElementById("sched-update-win");
+      const st = document.getElementById("sched-status-line");
+      const timeVal = inp ? inp.value.trim() : "";
+      if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(timeVal)) {
+        showToast("⚠️ اختر وقتاً صحيحاً بصيغة HH:mm");
+        return;
+      }
+      if (st) st.textContent = "⏳ جاري تحديث جدول السحب اليومي...";
+      try {
+        const res = await apiPost("/api/schedule/set", {
+          time: timeVal,
+          update_windows: winChk ? !!winChk.checked : true
+        });
+        showToast(res.message || ("✅ تم تحديث الموعد إلى " + timeVal));
+        if (st) {
+          const agLabel = res.antigravity_updated ? "Antigravity ✅" : "Antigravity —";
+          const winLabel = res.windows_updated ? "Windows ✅ (StartWhenAvailable)" : (res.windows_error ? "Windows ⚠️" : "Windows —");
+          st.innerHTML = `الموعد الجديد: <strong>${escapeHtml(res.time || timeVal)}</strong> (${escapeHtml(res.timezone || "Africa/Cairo")}) — ${agLabel} | ${winLabel}`;
+        }
+      } catch (e) {
+        showToast("خطأ تحديث الجدولة: " + e.message);
+        if (st) st.textContent = "⚠️ فشل التحديث: " + e.message;
+      }
+    };
+
     window.submitManualSocialImport = async function(ev) {
       ev.preventDefault();
       const platform = document.getElementById("imp-plat").value;
@@ -3575,9 +3756,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           gemini_api_key: document.getElementById("set-gemini-key").value.trim(),
           gemini_model: document.getElementById("set-gemini-model").value.trim(),
           local_base_url: document.getElementById("set-local-url").value.trim(),
+          local_api_key: (document.getElementById("set-local-api-key") ? document.getElementById("set-local-api-key").value.trim() : ""),
           local_model: document.getElementById("set-local-model").value.trim(),
           telegram_bot_token: document.getElementById("set-tg-token").value.trim(),
           telegram_chat_id: document.getElementById("set-tg-chat").value.trim(),
+          smtp_host: (document.getElementById("set-smtp-host") ? document.getElementById("set-smtp-host").value.trim() : ""),
+          smtp_port: (document.getElementById("set-smtp-port") ? document.getElementById("set-smtp-port").value.trim() : ""),
           smtp_user: document.getElementById("set-smtp-user").value.trim(),
           smtp_password: document.getElementById("set-smtp-pass").value.trim(),
           email_to: document.getElementById("set-email-to").value.trim()
@@ -3604,6 +3788,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           comments: document.getElementById("gp-comments").value
         });
         showToast("تم تسجيل المنشور في سجل النمو!");
+      } catch (e) { showToast("خطأ: " + e.message); }
+    };
+    window.logGrowthSnapshot = async function(ev) {
+      ev.preventDefault();
+      try {
+        await apiPost("/api/growth/log", {
+          entry_type: "snapshot",
+          platform: document.getElementById("gs-platform").value,
+          followers: document.getElementById("gs-followers").value
+        });
+        showToast("📈 تم تحديث لقطة المتابعين بنجاح!");
       } catch (e) { showToast("خطأ: " + e.message); }
     };
     window.sendToCarouselByPath = function(path) {
@@ -3708,6 +3903,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const w = 1080;
       const h = carouselRatio === "4/5" ? 1350 : (carouselRatio === "9/16" ? 1920 : 1080);
       const win = window.open("", "_blank");
+      if (!win || !win.document) {
+        showToast("⚠️ المتصفح حظر النافذة المنبثقة — اسمح بالـ Popups لتصدير PDF.");
+        return;
+      }
       win.document.write(`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>LinkedIn Carousel — ${escapeHtml(ownerHandle)}</title><style>@page{size:${w}px ${h}px;margin:0}body{margin:0;font-family:"Segoe UI","Cairo",Tahoma,sans-serif;background:#000}.slide{width:${w}px;height:${h}px;page-break-after:always;background:${t.bg};color:${t.text};padding:76px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between}.hdr{display:flex;justify-content:space-between;font-size:28px;opacity:.85}.ttl{font-size:54px;color:${t.accent};margin:0 0 32px;line-height:1.35}.bdy{font-size:35px;line-height:1.7}.ftr{font-size:26px;opacity:.8;border-top:2px solid ${t.border};padding-top:20px;display:flex;justify-content:space-between}</style></head><body>${slides.map((sl,i)=>{const ls=sl.split("\n");const isCover=slides.length>1&&i===0;return`<div class="slide"><div class="hdr"><span>${escapeHtml(ownerHandle)}</span><strong style="color:${t.accent}">${i+1} / ${slides.length}</strong></div><div style="${isCover?"text-align:center;margin:auto 0;":""}"><h1 class="ttl" style="${isCover?"font-size:66px;":""}">${escapeHtml((ls[0]||"").replace(/^#+\s*/,""))}</h1><div class="bdy">${formatSlideBodyHtml(ls.slice(1).join("\n"),t,"lg",true)}</div></div><div class="ftr"><span>${escapeHtml(ownerName)} • ${escapeHtml(brandTag)}</span><span>LinkedIn Carousel</span></div></div>`}).join("")}<script>setTimeout(()=>window.print(),300)<\/script></body></html>`);
       win.document.close();
     };
@@ -3767,6 +3966,37 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById(id).addEventListener("change", render);
     });
 
+    // Fast Keyboard Triage Shortcuts in Smart Feed (j/k next-prev, s star, e mark read, d promote to draft)
+    let _focusedCardIdx = -1;
+    document.addEventListener("keydown", (ev) => {
+      if (activeTab !== "feed" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const tag = (ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "");
+      if (tag === "input" || tag === "textarea" || tag === "select" || (ev.target && ev.target.isContentEditable)) return;
+      const cards = Array.from(document.querySelectorAll("#content article.card"));
+      if (!cards.length) return;
+      const key = ev.key.toLowerCase();
+      if (key === "j" || key === "k") {
+        ev.preventDefault();
+        _focusedCardIdx = key === "j"
+          ? Math.min(cards.length - 1, _focusedCardIdx + 1)
+          : Math.max(0, _focusedCardIdx <= 0 ? 0 : _focusedCardIdx - 1);
+        cards.forEach((c, i) => c.style.outline = i === _focusedCardIdx ? "2px solid var(--accent)" : "");
+        cards[_focusedCardIdx].scrollIntoView({ behavior: "smooth", block: "center" });
+      } else if (_focusedCardIdx >= 0 && _focusedCardIdx < cards.length && IS_LIVE) {
+        const card = cards[_focusedCardIdx];
+        if (key === "s") {
+          const btn = card.querySelector("button[onclick*=\"'starred'\"]");
+          if (btn) btn.click();
+        } else if (key === "e") {
+          const btn = card.querySelector("button[onclick*=\"'read'\"]");
+          if (btn) btn.click();
+        } else if (key === "d") {
+          const btn = card.querySelector("button[onclick*=\"'draft'\"]");
+          if (btn) btn.click();
+        }
+      }
+    });
+
     if (localStorage.getItem("manager_theme") === "light") document.body.classList.add("light");
     document.getElementById("theme-toggle").addEventListener("click", () => {
       document.body.classList.toggle("light");
@@ -3793,8 +4023,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const rawJson = decodeURIComponent(location.hash.slice("#cc_import=".length));
           history.replaceState(null, "", location.pathname);
           const payload = JSON.parse(rawJson);
+          const platName = payload.platform === "linkedin" ? "LinkedIn" : "X";
+          const itemCount = Array.isArray(payload.items) ? payload.items.length : 0;
+          if (!confirm(`هل تريد استيراد المحتوى من ${platName}${itemCount ? ` (${itemCount} عناصر)` : ""} إلى الموجز؟`)) {
+            showToast("تم إلغاء الاستيراد.");
+            return;
+          }
           switchTab("feed");
-          showToast("⏳ جاري استيراد منشورات " + (payload.platform === "linkedin" ? "LinkedIn" : "X") + " وتوليد البطاقات والمسودات...");
+          showToast("⏳ جاري استيراد منشورات " + platName + " وتوليد البطاقات والمسودات...");
           const res = await apiPost("/api/import/social", payload);
           showToast(res.message || "تم الاستيراد بنجاح!");
         } catch (e) {
@@ -3811,7 +4047,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 def render_dashboard_html(data: dict[str, Any] | None = None) -> str:
     if data is None:
         data = collect_data()
-    json_payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    json_payload = (
+        json.dumps(data, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     return HTML_TEMPLATE.replace("__DASHBOARD_DATA__", json_payload)
 
 
@@ -3819,6 +4062,11 @@ def main() -> None:
     ensure_initialized()
     data = collect_data()
     out_html = _path_for(DASHBOARD_HTML, _DEFAULT_DASHBOARD_HTML, "dashboard/index.html")
+    react_assets = out_html.parent / "assets"
+    if react_assets.is_dir() and out_html.exists() and "--force-legacy" not in sys.argv:
+        print(f"React v7 bundle detected at {out_html} — preserving React UI (skipping legacy HTML overwrite).")
+        print(f"Stats: {data['stats']}")
+        return
     atomic_write_text(out_html, render_dashboard_html(data))
     print(f"Command Center v5 rebuilt successfully: {out_html}")
     print(f"Stats: {data['stats']}")
