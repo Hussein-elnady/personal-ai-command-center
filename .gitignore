@@ -31,5 +31,6 @@ web/dist/
 config/accounts.json
 config/linkedin.json
 config/sources.json
+config/pillars.json
 config/persona.md
 config/preferences.md

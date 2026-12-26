@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "auto_archive": {
+    "enabled": true,
+    "after_days": 7,
+    "min_signal_score": 55
+  },
+  "editorial_cadence": {
+    "timezone": "Africa/Cairo",
+    "workdays": ["sun", "mon", "tue", "wed", "thu"],
+    "slots": [
+      {
+        "day": "sun",
+        "day_label": "الأحد",
+        "platform": "linkedin",
+        "kind": "post",
+        "label": "منشور LinkedIn رئيسي (تحليل عملي / حالة استخدام)",
+        "preferred_pillars": ["clinical-ai-nursing", "fhir-ontology"]
+      },
+      {
+        "day": "sun",
+        "day_label": "الأحد",
+        "platform": "x",
+        "kind": "reply",
+        "label": "ردود سريعة على أهم 1–2 نقاشات في X",
+        "preferred_pillars": ["agents-mcp-harness", "local-open-ai"]
+      },
+      {
+        "day": "mon",
+        "day_label": "الإثنين",
+        "platform": "x",
+        "kind": "thread",
+        "label": "ثريد أو بوست X رئيسي (تقني + خلاصة عملية)",
+        "preferred_pillars": ["local-open-ai", "agents-mcp-harness"]
+      },
+      {
+        "day": "mon",
+        "day_label": "الإثنين",
+        "platform": "linkedin",
+        "kind": "comment",
+        "label": "تعليق مهني على منشور قيادي في LinkedIn",
+        "preferred_pillars": ["healthtech-strategy", "clinical-ai-nursing"]
+      },
+      {
+        "day": "tue",
+        "day_label": "الثلاثاء",
+        "platform": "linkedin",
+        "kind": "post",
+        "label": "منشور LinkedIn ثانٍ (رؤية بحثية / معايير / مقارنة)",
+        "preferred_pillars": ["research-biostats", "fhir-ontology"]
+      },
+      {
+        "day": "tue",
+        "day_label": "الثلاثاء",
+        "platform": "x",
+        "kind": "reply",
+        "label": "رد عربي أو إنجليزي عالي القيمة على X",
+        "preferred_pillars": ["clinical-ai-nursing", "research-biostats"]
+      },
+      {
+        "day": "wed",
+        "day_label": "الأربعاء",
+        "platform": "x",
+        "kind": "quote",
+        "label": "اقتباس/بوست X لأداة مفتوحة المصدر أو ورقة جديدة",
+        "preferred_pillars": ["local-open-ai", "agents-mcp-harness"]
+      },
+      {
+        "day": "wed",
+        "day_label": "الأربعاء",
+        "platform": "linkedin",
+        "kind": "comment",
+        "label": "تعليق مركز على نقاش حوكمة أو ذكاء اصطناعي صحي",
+        "preferred_pillars": ["healthtech-strategy", "fhir-ontology"]
+      },
+      {
+        "day": "thu",
+        "day_label": "الخميس",
+        "platform": "review",
+        "kind": "review",
+        "label": "مراجعة الأسبوع + تنظيف الأرشيف + تحديث الـ Dossiers للأسبوع القادم",
+        "preferred_pillars": ["healthtech-strategy", "research-biostats"]
+      }
+    ]
+  },
+  "pillars": [
+    {
+      "id": "clinical-ai-nursing",
+      "label": "المعلوماتية الصحية والتمريض السريري",
+      "short": "Clinical AI & Nursing",
+      "icon": "🏥",
+      "color": "#06b6d4",
+      "weight": 12,
+      "keywords": [
+        "clinical ai", "nursing", "nurse", "cdss", "ehr", "emr", "hospital",
+        "patient", "triage", "ambient", "scribe", "clinical decision",
+        "bedside", "medgemma", "clinical", "medical", "healthcare", "radiology",
+        "pathology", "oncology", "icu", "sepsis", "diagnostic", "caregiver",
+        "تمريض", "سريري", "مستشفى", "مرضى", "توثيق صوتي"
+      ]
+    },
+    {
+      "id": "fhir-ontology",
+      "label": "معايير التبادل والأنطولوجيا",
+      "short": "FHIR & Ontologies",
+      "icon": "🧬",
+      "color": "#8b5cf6",
+      "weight": 12,
+      "keywords": [
+        "fhir", "hl7", "snomed", "icd-11", "icd-10", "loinc", "umls", "rxnorm",
+        "ontology", "knowledge graph", "interoperability", "da vinci", "cms-0057",
+        "pas", "dicom", "openehr", "omop", "schema", "terminology", "taxonomy",
+        "أنطولوجيا", "خريطة مفاهيم", "معايير طبية"
+      ]
+    },
+    {
+      "id": "local-open-ai",
+      "label": "النماذج المحلية ومفتوحة المصدر",
+      "short": "Local & Open AI",
+      "icon": "🖥️",
+      "color": "#10b981",
+      "weight": 10,
+      "keywords": [
+        "local", "on-prem", "on-premise", "ollama", "llama", "gemma",
+        "embeddinggemma", "open-weight", "open source", "open-source",
+        "quantized", "gguf", "vllm", "mistral", "qwen", "deepseek",
+        "privacy", "offline", "kaggle", "kllm", "edge ai", "small language model",
+        "slm", "nano", "محلي", "خصوصية", "مفتوح المصدر"
+      ]
+    },
+    {
+      "id": "agents-mcp-harness",
+      "label": "وكلاء الذكاء الاصطناعي والأتمتة",
+      "short": "Agents & MCP",
+      "icon": "🤖",
+      "color": "#6366f1",
+      "weight": 9,
+      "keywords": [
+        "agent", "agents", "agentic", "langgraph", "langchain", "mcp",
+        "model context protocol", "tooluniverse", "guardrail", "guardrails",
+        "harness", "workflow", "automation", "n8n", "multi-agent", "eval",
+        "evals", "evaluation", "hitl", "human-in-the-loop", "rag", "graphrag",
+        "orchestration", "copilot", "claude", "codex", "gemini", "وكيل", "وكلاء",
+        "أتمتة"
+      ]
+    },
+    {
+      "id": "research-biostats",
+      "label": "البحث العلمي والإحصاء والماجستير",
+      "short": "Research & Biostats",
+      "icon": "📚",
+      "color": "#f59e0b",
+      "weight": 10,
+      "keywords": [
+        "pubmed", "europepmc", "medrxiv", "biorxiv", "arxiv", "nature",
+        "jmir", "lancet", "bmj", "study", "trial", "rct", "systematic review",
+        "meta-analysis", "biostat", "regression", "survival", "pfs", "cohort",
+        "dataset", "benchmark", "validation", "peer-reviewed", "apa", "citation",
+        "doi", "pmid", "thesis", "paper", "preprint", "بحث علمي", "دراسة", "ماجستير"
+      ]
+    },
+    {
+      "id": "healthtech-strategy",
+      "label": "استراتيجية الصحة الرقمية والحوكمة والفرص",
+      "short": "Strategy & Grants",
+      "icon": "🏛️",
+      "color": "#ec4899",
+      "weight": 8,
+      "keywords": [
+        "governance", "regulation", "fda", "hipaa", "gdpr", "eu ai act",
+        "policy", "safety", "ethics", "bias", "adoption", "deployment",
+        "roi", "startup", "funding", "grant", "hackathon", "competition",
+        "novartis", "harvard", "hsil", "conference", "fellowship", "award",
+        "strategy", "digital health", "healthtech", "حوكمة", "مسابقة", "منحة", "هاكاثون"
+      ]
+    }
+  ]
+}

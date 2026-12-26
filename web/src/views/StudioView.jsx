@@ -10,8 +10,10 @@ import {
   Copy,
   Save,
   Plus,
+  Calendar,
 } from "lucide-react";
 import { apiPost } from "../api";
+import EditorialCalendarTab from "../components/EditorialCalendarTab";
 
 const LANES = [
   { id: "x_reply", label: "ردود X" },
@@ -179,6 +181,9 @@ export default function StudioView({ data, subTab, setSubTab, onRefresh, onNotif
         <button className={`subtab ${currentTab === "drafts" ? "active" : ""}`} onClick={() => setSubTab("drafts")}>
           <PenSquare size={14} /> المسودات ({drafts.filter((d) => d.status === "pending").length})
         </button>
+        <button className={`subtab ${currentTab === "calendar" ? "active" : ""}`} onClick={() => setSubTab("calendar")}>
+          <Calendar size={14} /> تقويم النشر ({(data?.editorial_calendar?.slots || []).length})
+        </button>
         <button className={`subtab ${currentTab === "playbooks" ? "active" : ""}`} onClick={() => setSubTab("playbooks")}>
           <FlaskConical size={14} /> Action Lab ({playbooks.length})
         </button>
@@ -186,6 +191,16 @@ export default function StudioView({ data, subTab, setSubTab, onRefresh, onNotif
           <LayoutTemplate size={14} /> Carousel ({carousels.length})
         </button>
       </div>
+
+      {currentTab === "calendar" && (
+        <EditorialCalendarTab
+          calendar={data?.editorial_calendar}
+          onRefresh={onRefresh}
+          onNotify={onNotify}
+          onLogActivity={onLogActivity}
+          onOpenDrafts={() => setSubTab("drafts")}
+        />
+      )}
 
       {currentTab === "drafts" && (
         <div className="stack">

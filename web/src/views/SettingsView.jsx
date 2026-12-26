@@ -14,6 +14,11 @@ export default function SettingsView({ data, subTab, setSubTab, onRefresh, onNot
   const [updateWin, setUpdateWin] = useState(true);
   const [newAcc, setNewAcc] = useState("");
   const [newMute, setNewMute] = useState("");
+  const [semBusy, setSemBusy] = useState(false);
+  const [evalRes, setEvalRes] = useState(null);
+  const [evalBusy, setEvalBusy] = useState(false);
+  const ranker = data?.ranking_profile || { total_events: 0, dismissed_count: 0, pillars: [], platforms: [], terms: [] };
+  const semStats = data?.semantic_stats || { model: "gemini-embedding-001", cached_vectors: 0, gemini_key_configured: false };
 
   useEffect(() => {
     apiGet("/api/schedule/get")
@@ -106,7 +111,168 @@ export default function SettingsView({ data, subTab, setSubTab, onRefresh, onNot
         <button className={`subtab ${currentTab === "schedule" ? "active" : ""}`} onClick={() => setSubTab("schedule")}>
           <Clock size={14} /> الجدولة اليومية
         </button>
+        <button className={`subtab ${currentTab === "brain" ? "active" : ""}`} onClick={() => setSubTab("brain")}>
+          🧠 ذاكرة المساعد الذكي
+        </button>
       </div>
+
+      {currentTab === "brain" && (
+        <div className="stack" style={{ gap: 16 }}>
+          <div className="card stack" style={{ gap: 10 }}>
+            <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div>
+                <h3 className="card-title" style={{ margin: 0 }}>🧠 ذاكرة الترتيب التكيّفي (Adaptive Ranking)</h3>
+                <p style={{ margin: "4px 0 0", fontSize: "0.8rem", color: "var(--muted)" }}>
+                  إجمالي إشارات التعلّم: <strong>{ranker.total_events}</strong> • مستبعد: <strong>{ranker.dismissed_count}</strong> • آخر تحديث: {ranker.updated_at || "—"}
+                </p>
+              </div>
+              <button
+                className="btn btn-sm"
+                onClick={async () => {
+                  try {
+                    const res = await apiPost("/api/ranker/reset", {});
+                    onNotify(res.message || "تمت إعادة الضبط.");
+                    onRefresh();
+                  } catch (err) {
+                    onNotify("⚠️ خطأ: " + err.message);
+                  }
+                }}
+              >
+                إعادة ضبط التعلّم
+              </button>
+            </div>
+            <div className="grid-3" style={{ gap: 10 }}>
+              <div style={{ padding: 10, borderRadius: 10, background: "var(--bg-elevated)" }}>
+                <strong style={{ fontSize: "0.8rem" }}>أوزان المحاور</strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  {(ranker.pillars || []).length === 0 ? <span style={{ fontSize: "0.75rem", color: "var(--muted)" }}>ابدأ بتثبيت/استبعاد كروت</span> : ranker.pillars.map((p) => (
+                    <span key={p.key} className={`badge ${p.weight >= 0 ? "badge-green" : "badge-rose"}`}>
+                      {p.key}: {p.weight > 0 ? "+" : ""}{p.weight}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div style={{ padding: 10, borderRadius: 10, background: "var(--bg-elevated)" }}>
+                <strong style={{ fontSize: "0.8rem" }}>أوزان المصادر</strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  {(ranker.platforms || []).length === 0 ? <span style={{ fontSize: "0.75rem", color: "var(--muted)" }}>لا توجد بيانات بعد</span> : ranker.platforms.map((p) => (
+                    <span key={p.key} className={`badge ${p.weight >= 0 ? "badge-cyan" : "badge-rose"}`}>
+                      {p.key}: {p.weight > 0 ? "+" : ""}{p.weight}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div style={{ padding: 10, borderRadius: 10, background: "var(--bg-elevated)" }}>
+                <strong style={{ fontSize: "0.8rem" }}>أهم المصطلحات المتعلَّمة</strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  {(ranker.terms || []).length === 0 ? <span style={{ fontSize: "0.75rem", color: "var(--muted)" }}>لا توجد بيانات بعد</span> : ranker.terms.map((t) => (
+                    <span key={t.key} className={`badge ${t.weight >= 0 ? "badge-accent" : "badge-rose"}`}>
+                      {t.key}: {t.weight > 0 ? "+" : ""}{t.weight}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="card stack" style={{ gap: 10 }}>
+            <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div>
+                <h3 className="card-title" style={{ margin: 0 }}>✨ الفهرس الدلالي المحلي (Gemini Embeddings)</h3>
+                <p style={{ margin: "4px 0 0", fontSize: "0.8rem", color: "var(--muted)" }}>
+                  النموذج: <code>{semStats.model}</code> • متجهات مخزّنة: <strong>{semStats.cached_vectors}</strong> • مفتاح Gemini: <strong>{semStats.gemini_key_configured ? "مضبوط ✅" : "غير مضبوط ⚠️"}</strong>
+                </p>
+              </div>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={semBusy}
+                onClick={async () => {
+                  setSemBusy(true);
+                  try {
+                    const res = await apiPost("/api/semantic/index", { max_new: 25 });
+                    if (res.ok) {
+                      onNotify(`✅ تمت فهرسة +${res.added} عنصر (متخطّى: ${res.skipped}).`);
+                      onRefresh();
+                    } else {
+                      onNotify("⚠️ " + (res.error || "تعذرت الفهرسة."));
+                    }
+                  } catch (err) {
+                    onNotify("⚠️ خطأ الفهرسة: " + err.message);
+                  } finally {
+                    setSemBusy(false);
+                  }
+                }}
+              >
+                {semBusy ? "جاري الفهرسة..." : "تحديث الفهرس الدلالي (دفعة 25)"}
+              </button>
+            </div>
+          </div>
+
+          <div className="card stack" style={{ gap: 12 }}>
+            <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div>
+                <h3 className="card-title" style={{ margin: 0 }}>🩺 تشخيص صحة وجاهزية المساعد الذكي (Eval Harness)</h3>
+                <p style={{ margin: "4px 0 0", fontSize: "0.8rem", color: "var(--muted)" }}>
+                  يفحص الأعمدة، تجميع المواضيع، تقويم الأسبوع، التعلّم التكيّفي، البحث الدلالي، Copilot، وحماية HITL.
+                </p>
+              </div>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={evalBusy}
+                onClick={async () => {
+                  setEvalBusy(true);
+                  try {
+                    const res = await apiGet("/api/assistant/eval");
+                    setEvalRes(res);
+                    onNotify(`📊 جاهزية المساعد الآن: ${res.percent}% (${res.grade})`);
+                  } catch (err) {
+                    onNotify("⚠️ تعذر تشغيل التشخيص: " + err.message);
+                  } finally {
+                    setEvalBusy(false);
+                  }
+                }}
+              >
+                {evalBusy ? "جاري الفحص..." : "تشغيل التشخيص الآن"}
+              </button>
+            </div>
+            {evalRes && (
+              <div className="stack" style={{ gap: 8 }}>
+                <div className="row-between" style={{ padding: 10, borderRadius: 10, background: "var(--bg-elevated)" }}>
+                  <strong style={{ fontSize: "1rem" }}>
+                    النتيجة الإجمالية: {evalRes.percent}% ({evalRes.score} / {evalRes.max_score})
+                  </strong>
+                  <span className={`badge ${evalRes.percent >= 85 ? "badge-green" : evalRes.percent >= 70 ? "badge-cyan" : "badge-amber"}`}>
+                    {evalRes.grade}
+                  </span>
+                </div>
+                {(evalRes.checks || []).map((c, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: 10,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                      fontSize: "0.82rem",
+                    }}
+                  >
+                    <div className="row-between" style={{ gap: 8 }}>
+                      <strong>
+                        {c.status === "pass" ? "✅" : c.status === "warn" ? "⚠️" : "❌"} {c.name}
+                      </strong>
+                      <span className="badge">
+                        {c.score} / {c.max_score}
+                      </span>
+                    </div>
+                    <div style={{ color: "var(--muted)", marginTop: 3 }}>{c.detail}</div>
+                    {c.fix && <div style={{ color: "var(--cyan)", marginTop: 3 }}>← المقترح: {c.fix}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {currentTab === "growth" && (
         <div className="stack">

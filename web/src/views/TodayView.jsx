@@ -218,9 +218,14 @@ export default function TodayView({
         <>
           <div className="grid-4">
             <div className="kpi-card" onClick={() => onNavigate("intel", "feed")} style={{ cursor: "pointer" }}>
-              <div className="kpi-label"><span>بطاقات غير مقروءة</span><span className="badge badge-cyan">Feed</span></div>
+              <div className="kpi-label"><span>بطاقات نشطة غير مقروءة</span><span className="badge badge-cyan">Feed</span></div>
               <div className="kpi-val">{stats.atomic_unread ?? 0}</div>
-              <div className="kpi-meta">من إجمالي {stats.atomic_total ?? 0} بطاقة ذكية</div>
+              <div className="kpi-meta">{stats.atomic_archived ?? 0} مؤرشف تلقائيًا من أصل {stats.atomic_total ?? 0}</div>
+            </div>
+            <div className="kpi-card" onClick={() => onNavigate("intel", "dossiers")} style={{ cursor: "pointer" }}>
+              <div className="kpi-label"><span>ملفات المواضيع (Dossiers)</span><span className="badge badge-accent">6 أعمدة</span></div>
+              <div className="kpi-val">{stats.dossiers ?? 0}</div>
+              <div className="kpi-meta">{(data?.editorial_calendar?.slots || []).length} مهام في تقويم الأسبوع</div>
             </div>
             <div className="kpi-card" onClick={() => onNavigate("studio", "drafts")} style={{ cursor: "pointer" }}>
               <div className="kpi-label"><span>مسودات تنتظر المراجعة</span><span className="badge badge-amber">HITL</span></div>
@@ -238,6 +243,159 @@ export default function TodayView({
               <div className="kpi-meta">إجمالي {decisions.length} قرار مسجل</div>
             </div>
           </div>
+
+          {(data?.morning_brief?.actions?.length > 0) && (
+            <div className="card stack" style={{ gap: 12, borderColor: "var(--cyan)", background: "var(--bg-elevated)" }}>
+              <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <h3 className="card-title" style={{ margin: 0 }}>
+                    🤖 ملخص المساعد التنفيذي — اعمل الـ 3 دول النهارده
+                  </h3>
+                  <p style={{ margin: "3px 0 0", fontSize: "0.78rem", color: "var(--muted)" }}>
+                    مُرتّب تلقائيًا حسب ذاكرة التعلّم التكيّفي ({data?.ranking_profile?.total_events || 0} إشارة تقييم).
+                  </p>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    try {
+                      const res = await apiPost("/api/brief/send_telegram", {});
+                      onNotify(res.message || "✅ تم إرسال الملخص إلى Telegram.");
+                    } catch (err) {
+                      onNotify("⚠️ تعذر إرسال Telegram: " + err.message);
+                    }
+                  }}
+                >
+                  ✈️ إرسال لـ Telegram
+                </button>
+              </div>
+              <div className="grid-3" style={{ gap: 10 }}>
+                {data.morning_brief.actions.map((act) => (
+                  <div
+                    key={act.slot}
+                    className="card stack"
+                    style={{ gap: 6, padding: 12, justifyContent: "space-between" }}
+                  >
+                    <div className="stack" style={{ gap: 6 }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <span className="badge badge-cyan">{act.slot}</span>
+                        <span className="badge badge-accent">{act.badge}</span>
+                      </div>
+                      <strong style={{ fontSize: "0.9rem", lineHeight: 1.45 }}>{act.title}</strong>
+                      {act.subtitle && <div style={{ fontSize: "0.76rem", color: "var(--muted)" }}>{act.subtitle}</div>}
+                      {act.summary && <div style={{ fontSize: "0.78rem", color: "var(--muted)", lineHeight: 1.5 }}>{act.summary}</div>}
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        className="btn btn-sm btn-primary"
+                        onClick={() => onNavigate(act.target.section, act.target.tab)}
+                      >
+                        {act.action_label}
+                      </button>
+                      {act.url && (
+                        <a href={act.url} target="_blank" rel="noopener noreferrer" className="btn btn-sm">
+                          <ArrowUpRight size={13} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(data?.proactive_nudges?.length > 0) && (
+            <div className="card stack" style={{ gap: 10 }}>
+              <div className="row-between">
+                <h3 className="card-title" style={{ margin: 0 }}>🔔 تنبيهات استباقية ومتابعات معلّقة</h3>
+                <span className="badge badge-amber">{data.proactive_nudges.length} متابعة</span>
+              </div>
+              <div className="stack" style={{ gap: 8 }}>
+                {data.proactive_nudges.map((n) => (
+                  <div
+                    key={n.id}
+                    className="row-between"
+                    style={{
+                      gap: 10,
+                      flexWrap: "wrap",
+                      padding: "9px 12px",
+                      borderRadius: 10,
+                      background: "var(--bg-elevated)",
+                      border: `1px solid ${n.severity === "high" ? "rgba(245,158,11,0.45)" : "var(--border)"}`,
+                    }}
+                  >
+                    <div>
+                      <strong style={{ fontSize: "0.86rem" }}>
+                        {n.icon} {n.title}
+                      </strong>
+                      <div style={{ fontSize: "0.76rem", color: "var(--muted)", marginTop: 2 }}>{n.detail}</div>
+                    </div>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => onNavigate(n.target.section, n.target.tab)}
+                    >
+                      {n.action_label}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(data?.editorial_calendar?.slots?.length > 0 || (data?.dossiers || []).length > 0) && (
+            <div className="card stack" style={{ gap: 10 }}>
+              <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <h3 className="card-title" style={{ margin: 0 }}>
+                    📅 خطة الأسبوع ({data?.editorial_calendar?.week_id || data?.editorial_calendar?.week_key}) & ملفات المواضيع
+                  </h3>
+                  <p style={{ margin: "4px 0 0", fontSize: "0.78rem", color: "var(--muted)" }}>
+                    {stats.dossiers ?? (data?.dossiers || []).length} ملف موضوع عبر {(data?.pillars || []).length} أعمدة •{" "}
+                    🔥 {stats.dossiers_hot ?? 0} ملف ساخن • 📦 {stats.atomic_archived ?? 0} كارت مؤرشف تلقائيًا
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button className="btn btn-sm" onClick={() => onNavigate("intel", "dossiers")}>
+                    ملفات المواضيع
+                  </button>
+                  <button className="btn btn-sm btn-primary" onClick={() => onNavigate("studio", "calendar")}>
+                    تقويم النشر التفاعلي
+                  </button>
+                </div>
+              </div>
+              <div className="grid-3" style={{ gap: 8 }}>
+                {(data?.editorial_calendar?.slots || [])
+                  .filter((s) => s.status !== "done")
+                  .slice(0, 3)
+                  .map((s) => (
+                    <div
+                      key={s.id}
+                      onClick={() => onNavigate("studio", "calendar")}
+                      style={{
+                        cursor: "pointer",
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        background: "var(--bg-elevated)",
+                        border: s.is_today ? "1px solid var(--cyan)" : "1px solid var(--border)",
+                        fontSize: "0.8rem",
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                        <span className="badge badge-accent">{s.day_label}</span>
+                        <span className="badge">{s.platform}</span>
+                        {s.is_today && <span className="badge badge-cyan">اليوم</span>}
+                      </div>
+                      <div style={{ fontWeight: 600 }}>{s.label}</div>
+                      {s.dossier && (
+                        <div style={{ fontSize: "0.73rem", color: "var(--muted)", marginTop: 4 }}>
+                          {s.dossier.pillar_icon} {s.dossier.title.slice(0, 56)}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
 
           <div className="card stack" style={{ gap: 12, borderColor: "rgba(99, 102, 241, 0.35)" }}>
             <div className="row-between">

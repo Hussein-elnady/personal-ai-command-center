@@ -15,6 +15,8 @@ const KIND_LABELS = {
 export default function SearchModal({ open, onClose, onNavigate }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
+  const [semanticMode, setSemanticMode] = useState(false);
+  const [actualMode, setActualMode] = useState("");
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef(null);
@@ -38,24 +40,32 @@ export default function SearchModal({ open, onClose, onNavigate }) {
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
-        const res = await apiGet(
-          `/api/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&limit=24`
-        );
-        setResults(res.results || []);
+        if (semanticMode) {
+          const res = await apiGet(`/api/semantic/search?q=${encodeURIComponent(q)}&limit=16`);
+          setActualMode(res.mode || "");
+          setResults(res.results || []);
+        } else {
+          setActualMode("keyword");
+          const res = await apiGet(
+            `/api/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&limit=24`
+          );
+          setResults(res.results || []);
+        }
       } catch (_e) {
         setResults([]);
       } finally {
         setLoading(false);
       }
-    }, 180);
+    }, 200);
     return () => clearTimeout(timer);
-  }, [open, query, kind]);
+  }, [open, query, kind, semanticMode]);
 
   if (!open) return null;
 
   function jump(r) {
     const k = String(r.kind || "").toLowerCase();
     if (k.includes("draft")) onNavigate("studio", "drafts");
+    else if (k.includes("dossier")) onNavigate("intel", "dossiers");
     else if (k.includes("playbook")) onNavigate("studio", "playbooks");
     else if (k.includes("inbox")) onNavigate("today", "inbox");
     else if (k.includes("knowledge")) onNavigate("intel", "knowledge");
@@ -84,8 +94,14 @@ export default function SearchModal({ open, onClose, onNavigate }) {
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
-          {Object.entries(KIND_LABELS).map(([k, lbl]) => (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12, alignItems: "center" }}>
+          <button
+            className={`chip ${semanticMode ? "active" : ""}`}
+            onClick={() => setSemanticMode((v) => !v)}
+          >
+            {semanticMode ? "🧠 بحث دلالي بالمعنى (نشط)" : "🧠 فعّل البحث الدلالي (Gemini)"}
+          </button>
+          {!semanticMode && Object.entries(KIND_LABELS).map(([k, lbl]) => (
             <button
               key={k}
               className={`chip ${kind === k ? "active" : ""}`}
@@ -94,6 +110,11 @@ export default function SearchModal({ open, onClose, onNavigate }) {
               {lbl}
             </button>
           ))}
+          {semanticMode && actualMode && (
+            <span className="badge badge-accent">
+              {actualMode === "gemini" ? "Gemini Embeddings" : "Fallback محلي (حدّث الفهرس من الإعدادات)"}
+            </span>
+          )}
         </div>
 
         {loading && (

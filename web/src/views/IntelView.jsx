@@ -17,9 +17,13 @@ import {
   Link2,
   Sparkles,
   Trash2,
+  FolderKanban,
+  Pin,
+  ArchiveRestore,
 } from "lucide-react";
 import { apiPost } from "../api";
 import MdBlock from "../components/MdBlock";
+import DossiersTab from "../components/DossiersTab";
 import { scoreItem } from "../utils/signalScore";
 
 const QUICK_TOPICS = ["FHIR", "SNOMED", "AI Agents", "LangGraph", "Clinical AI", "Guardrails", "RAG", "MCP"];
@@ -65,7 +69,7 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
     return items.filter((it) => {
       if (sourceFilter !== "all" && (it.platform || "").toLowerCase() !== sourceFilter) return false;
       if (domainFilter !== "all") {
-        const doms = [it.domain, ...(it.domains || [])].map((x) => String(x || "").toLowerCase());
+        const doms = [it.pillar_id, it.domain, ...(it.domains || []), ...(it.secondary_pillars || [])].map((x) => String(x || "").toLowerCase());
         if (!doms.includes(domainFilter)) return false;
       }
       if (dateFilter === "today" && todayIso && it.date !== todayIso) return false;
@@ -73,20 +77,21 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
         const diffDays = (new Date(todayIso) - new Date(it.date)) / (1000 * 60 * 60 * 24);
         if (diffDays > 7) return false;
       }
-      if (readFilter === "unread" && it.read) return false;
+      if (readFilter === "unread" && (it.read || it.auto_archived)) return false;
+      if (readFilter === "archived" && !it.auto_archived) return false;
       if (readFilter === "starred" && !it.starred) return false;
       const summaryText = it.summary_md || it.summary || "";
       const deepText = it.deep_md || it.deep || "";
       if (topicChip) {
-        const hay = `${it.title || ""} ${summaryText} ${deepText} ${(it.domains || []).join(" ")}`.toLowerCase();
+        const hay = `${it.title || ""} ${summaryText} ${deepText} ${(it.domains || []).join(" ")} ${(it.matched_terms || []).join(" ")}`.toLowerCase();
         if (!hay.includes(topicChip.toLowerCase())) return false;
       }
       if (searchQ.trim()) {
-        const hay = `${it.title || ""} ${summaryText} ${deepText} ${it.digest_title || ""} ${it.url || ""}`.toLowerCase();
+        const hay = `${it.title || ""} ${summaryText} ${deepText} ${it.digest_title || ""} ${it.url || ""} ${it.pillar_label || ""}`.toLowerCase();
         if (!hay.includes(searchQ.trim().toLowerCase())) return false;
       }
       return true;
-    }).map((it) => ({ ...it, _signal: scoreItem(it, todayIso) }))
+    }).map((it) => ({ ...it, _signal: it.signal_score !== undefined ? { score: it.signal_score, reasons: it.signal_reasons || [] } : scoreItem(it, todayIso) }))
       .sort((a, b) => {
         if (sortBy === "date") return String(b.date || "").localeCompare(String(a.date || ""));
         return b._signal.score - a._signal.score;
@@ -275,7 +280,10 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
 
       <div className="subtabs">
         <button className={`subtab ${currentTab === "feed" ? "active" : ""}`} onClick={() => setSubTab("feed")}>
-          <Flame size={14} /> الخلاصة الذكية ({items.filter((i) => !i.read).length})
+          <Flame size={14} /> الخلاصة الذكية ({items.filter((i) => !i.read && !i.auto_archived).length})
+        </button>
+        <button className={`subtab ${currentTab === "dossiers" ? "active" : ""}`} onClick={() => setSubTab("dossiers")}>
+          <FolderKanban size={14} /> ملفات المواضيع ({(data?.dossiers || []).length})
         </button>
         <button className={`subtab ${currentTab === "digests" ? "active" : ""}`} onClick={() => setSubTab("digests")}>
           <FileText size={14} /> التقارير ({(data?.digests || []).length})
@@ -313,14 +321,19 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
                   <option value="7d">آخر 7 أيام</option>
                 </select>
                 <select className="select" value={domainFilter} onChange={(e) => setDomainFilter(e.target.value)}>
-                  {Object.entries(DOMAIN_LABELS).map(([k, lbl]) => (
+                  <option value="all">كل الأعمدة والمجالات</option>
+                  {(data?.pillars || []).map((p) => (
+                    <option key={p.id} value={p.id}>{p.icon} {p.short}</option>
+                  ))}
+                  {Object.entries(DOMAIN_LABELS).filter(([k]) => k !== "all").map(([k, lbl]) => (
                     <option key={k} value={k}>{lbl}</option>
                   ))}
                 </select>
                 <select className="select" value={readFilter} onChange={(e) => setReadFilter(e.target.value)}>
-                  <option value="unread">غير مقروء</option>
-                  <option value="all">الكل</option>
+                  <option value="unread">النشطة غير المقروءة</option>
                   <option value="starred">مميزة بنجمة ⭐</option>
+                  <option value="archived">📦 الأرشيف التلقائي ({items.filter((i) => i.auto_archived).length})</option>
+                  <option value="all">الكل ({items.length})</option>
                 </select>
                 <select className="select" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
                   <option value="score">الأعلى قيمة (Signal)</option>
@@ -378,6 +391,12 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
                         {it._signal && (
                           <span className={`badge ${it._signal.score >= 55 ? "badge-green" : "badge-amber"}`}>
                             🔥 {it._signal.score}
+                            {it.adaptive_delta ? ` (${it.adaptive_delta > 0 ? "+" : ""}${it.adaptive_delta})` : ""}
+                          </span>
+                        )}
+                        {it.adaptive_reasons && it.adaptive_reasons.length > 0 && (
+                          <span className="badge" title="سبب الترتيب التكيّفي" style={{ fontSize: "0.7rem" }}>
+                            🧠 {it.adaptive_reasons[0]}
                           </span>
                         )}
                         <span className="badge badge-cyan">{it.platform || "intel"}</span>
@@ -502,6 +521,54 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
                         <button className="btn btn-sm" onClick={() => promoteItem(it, "draft")}>
                           لمسودة
                         </button>
+                        <button
+                          className={`btn btn-sm ${it.pinned ? "btn-primary" : ""}`}
+                          title="تثبيت البطاقة ومنع أرشفتها تلقائيًا"
+                          onClick={() => toggleState(it, { pinned: !it.pinned })}
+                        >
+                          <Pin size={13} /> {it.pinned ? "مثبّت" : "تثبيت"}
+                        </button>
+                        {!it.dismissed && (
+                          <button
+                            className="btn btn-sm"
+                            title="غير مهم — يدرّب المساعد على تقليل المواضيع المشابهة"
+                            onClick={async () => {
+                              try {
+                                await apiPost("/api/ranker/feedback", {
+                                  item_id: it.id,
+                                  action: "dismiss",
+                                  pillar_id: it.pillar_id || "",
+                                  platform: it.platform || "",
+                                  terms: it.matched_terms || [],
+                                  title: it.title || "",
+                                });
+                                onLogActivity?.("ranker", `استبعاد (تعلّم تكيّفي): ${it.title || it.id}`);
+                                onNotify("🧠 تم الاستبعاد وتحديث ذوق المساعد الذكي.");
+                                onRefresh();
+                              } catch (err) {
+                                onNotify("⚠️ خطأ: " + err.message);
+                              }
+                            }}
+                          >
+                            👎 غير مهم
+                          </button>
+                        )}
+                        {it.auto_archived && (
+                          <button
+                            className="btn btn-sm btn-success"
+                            onClick={() => toggleState(it, { unarchived: true })}
+                          >
+                            <ArchiveRestore size={13} /> استرجاع من الأرشيف
+                          </button>
+                        )}
+                        {it.cluster_size > 1 && (
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => setSubTab("dossiers")}
+                          >
+                            <FolderKanban size={13} /> +{it.cluster_size - 1} مرتبط
+                          </button>
+                        )}
                         {isResearch && (
                           <button className="btn btn-sm btn-success" onClick={() => lookupCitation(it)}>
                             <GraduationCap size={13} /> APA 7th & PDF
@@ -522,6 +589,16 @@ export default function IntelView({ data, subTab, setSubTab, onRefresh, onNotify
         </>
       )}
 
+      {currentTab === "dossiers" && (
+        <DossiersTab
+          pillars={data?.pillars || []}
+          dossiers={data?.dossiers || []}
+          archivePolicy={data?.archive_policy || {}}
+          onRefresh={onRefresh}
+          onNotify={onNotify}
+          onLogActivity={onLogActivity}
+        />
+      )}
       {currentTab === "digests" && <DocList docs={data?.digests || []} empty="لا توجد تقارير بعد." />}
       {currentTab === "weekly" && <WeeklyRadarList docs={data?.weekly || []} todayIso={todayIso} />}
       {currentTab === "knowledge" && <DocList docs={data?.knowledge || []} empty="قاعدة المعرفة فارغة حاليًا." />}

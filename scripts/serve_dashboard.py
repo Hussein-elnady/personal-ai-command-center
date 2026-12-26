@@ -848,6 +848,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 import search_index
                 results = search_index.search_docs(q, kind=kind, domain=domain, limit=lim)
                 self.send_json({"ok": True, "query": q, "count": len(results), "results": results})
+            elif req_path == "/api/semantic/search":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                raw_lim = (qs.get("limit") or ["12"])[0]
+                try:
+                    lim = max(1, min(int(raw_lim), 50))
+                except ValueError:
+                    lim = 12
+                import semantic_index
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                res = semantic_index.semantic_search(q, cur_data, top_k=lim, root=ROOT)
+                self.send_json(res)
+            elif req_path == "/api/assistant/eval":
+                import assistant_eval
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                res = assistant_eval.run_eval(cur_data, root=ROOT)
+                self.send_json(res)
             elif req_path == "/api/decisions":
                 import decisions_service
                 with STATE_LOCK:
@@ -973,9 +992,40 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         cur["starred"] = _parse_strict_bool(payload["starred"], "starred")
                     if "read" in payload:
                         cur["read"] = _parse_strict_bool(payload["read"], "read")
+                    if "pinned" in payload:
+                        cur["pinned"] = _parse_strict_bool(payload["pinned"], "pinned")
+                    if "unarchived" in payload:
+                        cur["unarchived"] = _parse_strict_bool(payload["unarchived"], "unarchived")
                     st[item_id] = cur
                     atomic_write_text(items_state_path, json.dumps(st, ensure_ascii=False, indent=2) + "\n")
                     data = sync_static_dashboard()
+                    # Feed user state changes into Adaptive Ranker
+                    try:
+                        import adaptive_ranker
+                        it_obj = next((x for x in (data.get("atomic_items") or []) if x.get("id") == item_id), None)
+                        if it_obj:
+                            act = None
+                            if "pinned" in payload:
+                                act = "pin" if cur.get("pinned") else "unpin"
+                            elif "starred" in payload:
+                                act = "star" if cur.get("starred") else "unstar"
+                            elif "unarchived" in payload and cur.get("unarchived"):
+                                act = "unarchive"
+                            elif "read" in payload and cur.get("read"):
+                                act = "read"
+                            if act:
+                                adaptive_ranker.record_feedback(
+                                    act,
+                                    item_id=item_id,
+                                    pillar_id=str(it_obj.get("pillar_id") or ""),
+                                    platform=str(it_obj.get("platform") or ""),
+                                    terms=list(it_obj.get("matched_terms") or []),
+                                    title=str(it_obj.get("title") or ""),
+                                    root=ROOT,
+                                )
+                                data = sync_static_dashboard()
+                    except Exception:
+                        pass
                 self.send_json({"ok": True, "data": data})
                 return
 
@@ -1666,6 +1716,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             )
                             learned = True
                     data = sync_static_dashboard()
+                    # outcome_posted_feedback: feed published drafts back into Adaptive Ranker
+                    if status == "posted":
+                        try:
+                            import adaptive_ranker
+                            adaptive_ranker.record_feedback(
+                                "promote",
+                                item_id=str(rel_path),
+                                pillar_id=str(meta.get("domain") or ""),
+                                platform=str(meta.get("platform") or ""),
+                                title=str(meta.get("title") or ""),
+                                root=ROOT,
+                            )
+                        except Exception:
+                            pass
                 self.send_json({"ok": True, "learned": learned, "data": data})
                 return
 
@@ -2158,6 +2222,211 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     )
                     summary = decisions_service.get_decision_summary()
                 self.send_json({"ok": True, "decision": updated, "summary": summary})
+                return
+
+            # --- Topic Dossiers & Editorial Calendar ---
+            if req_path == "/api/calendar/update":
+                import topic_engine
+                week_id = _clean_str(payload, "week_id")
+                slot_id = _clean_str(payload, "slot_id")
+                if not week_id or not slot_id:
+                    raise ValueError("week_id and slot_id are required")
+                with STATE_LOCK:
+                    entry = topic_engine.update_calendar_slot(
+                        week_id,
+                        slot_id,
+                        status=_clean_str(payload, "status") if "status" in payload else None,
+                        draft_path=_clean_str(payload, "draft_path") if "draft_path" in payload else None,
+                        note=_clean_str(payload, "note") if "note" in payload else None,
+                        root=ROOT,
+                    )
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "entry": entry, "editorial_calendar": data.get("editorial_calendar")})
+                return
+
+            if req_path == "/api/dossiers/summarize":
+                import topic_engine
+                dossier_id = _clean_str(payload, "dossier_id")
+                if not dossier_id:
+                    raise ValueError("dossier_id is required")
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                dos = next((d for d in cur_data.get("dossiers", []) if d.get("id") == dossier_id), None)
+                if not dos:
+                    raise ValueError("Topic Dossier not found")
+                items_text = "\n".join(
+                    f"- ({it.get('date')}, {it.get('platform')}) {it.get('title')}" for it in (dos.get("items") or [])[:10]
+                )
+                prompt = (
+                    "لخّص ملف الموضوع التالي بالعامية المصرية المهنية مع الحفاظ على المصطلحات التقنية الإنجليزية كما هي.\n"
+                    "اكتب فقرة تنفيذية واضحة من 3–4 جمل توضّح: ما القصة/الاتجاه المشترك؟ ولماذا يهمنا الآن في Health Informatics / AI؟\n\n"
+                    f"العمود: {dos.get('pillar_label')}\n"
+                    f"العنوان: {dos.get('title')}\n"
+                    f"البطاقات المجمّعة:\n{items_text}\n"
+                )
+                res = call_llm(prompt, system="أنت محرر استخبارات تقنية وطبية دقيقة. لا تختلق أي أرقام غير موجودة في المدخلات.")
+                if not res.get("ok"):
+                    self.send_json({"ok": False, "error": res.get("error", "AI unavailable")}, status=400)
+                    return
+                with STATE_LOCK:
+                    saved = topic_engine.save_dossier_summary(dossier_id, dos.get("title", ""), res.get("text", ""), root=ROOT)
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "summary": saved, "dossiers": data.get("dossiers")})
+                return
+
+            if req_path == "/api/dossiers/generate_draft":
+                import topic_engine
+                dossier_id = _clean_str(payload, "dossier_id")
+                platform = (_clean_str(payload, "platform", "linkedin") or "linkedin").lower()
+                kind = (_clean_str(payload, "kind", "post") or "post").lower()
+                week_id = _clean_str(payload, "week_id")
+                slot_id = _clean_str(payload, "slot_id")
+                if platform not in ("x", "linkedin"):
+                    platform = "linkedin"
+                if not dossier_id:
+                    raise ValueError("dossier_id is required")
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                dos = next((d for d in cur_data.get("dossiers", []) if d.get("id") == dossier_id), None)
+                if not dos:
+                    raise ValueError("Topic Dossier not found")
+                items_text = "\n".join(
+                    f"- ({it.get('date')}, {it.get('platform')}) {it.get('title')} — {it.get('url') or ''}"
+                    for it in (dos.get("items") or [])[:8]
+                )
+                format_hint = (
+                    "ثريد X من 4–5 تغريدات قصيرة واضحة ومرقمة (بدون هاشتاجات مبالغ فيها)"
+                    if platform == "x" and kind == "thread"
+                    else (
+                        "رد/اقتباس X موجز وذكي (أقل من 280 حرف) يضيف زاوية عملية"
+                        if platform == "x"
+                        else (
+                            "تعليق LinkedIn احترافي ومختصر (3–4 سطور)"
+                            if kind == "comment"
+                            else "منشور LinkedIn كامل بأسلوب إنساني طبيعي بالعامية المصرية المهنية مع الحفاظ على المصطلحات التقنية الإنجليزية"
+                        )
+                    )
+                )
+                style_block = format_few_shot_block(classify_lane(platform, kind))
+                prompt = (
+                    f"اكتب مسودة {format_hint} بناءً على ملف الموضوع التالي فقط (لا تختلق أرقامًا).\n"
+                    "تجنب تمامًا أسلوب الذكاء الاصطناعي المكرر (مثل: في عالم يتسارع، ليس مجرد كذا بل كذا، خاتمة وعظية).\n"
+                    f"العمود: {dos.get('pillar_label')}\n"
+                    f"العنوان: {dos.get('title')}\n"
+                    f"الملخص: {dos.get('summary')}\n"
+                    f"المصادر والبطاقات المجمّعة:\n{items_text}\n"
+                    + (f"\nأمثلة من أسلوب الكاتب:\n{style_block}\n" if style_block else "")
+                )
+                ai_res = call_llm(prompt, system="أنت محرر محتوى متخصص في المعلوماتية الصحية والذكاء الاصطناعي. اكتب بصوت إنساني مصري مهني.")
+                draft_body = (
+                    ai_res.get("text", "").strip()
+                    if ai_res.get("ok") and ai_res.get("text")
+                    else (
+                        f"💡 فكرة من ملف الموضوع: {dos.get('title')}\n\n"
+                        f"{dos.get('summary')}\n\n"
+                        "أهم النقاط من المصادر المجمّعة:\n"
+                        + "\n".join(f"- {it.get('title')}" for it in (dos.get("items") or [])[:4])
+                    )
+                )
+                today_s = datetime.now().strftime("%Y-%m-%d")
+                slug = re.sub(r"[^a-z0-9\-]+", "-", f"{today_s}-{platform}-{kind}-{dossier_id}".lower()).strip("-")[:68]
+                draft_file = _unique_md_path(ROOT / "drafts", slug)
+                meta = {
+                    "title": f"{platform.upper()} {kind}: {dos.get('title', '')[:70]}",
+                    "date": today_s,
+                    "platform": platform,
+                    "type": kind,
+                    "status": "pending",
+                    "domain": dos.get("pillar_id", "clinical-ai-nursing"),
+                    "dossier_id": dossier_id,
+                    "source_url": (dos.get("urls") or [""])[0],
+                }
+                with STATE_LOCK:
+                    atomic_write_text(draft_file, serialize_markdown(meta, draft_body))
+                    rel_path = draft_file.relative_to(ROOT).as_posix()
+                    if week_id and slot_id:
+                        topic_engine.update_calendar_slot(
+                            week_id,
+                            slot_id,
+                            status="draft_ready",
+                            draft_path=rel_path,
+                            root=ROOT,
+                        )
+                    data = sync_static_dashboard()
+                self.send_json({
+                    "ok": True,
+                    "message": f"✅ تم توليد المسودة وربطها بالـ Dossier ({rel_path}).",
+                    "draft_path": rel_path,
+                    "used_ai": bool(ai_res.get("ok")),
+                    "editorial_calendar": data.get("editorial_calendar"),
+                })
+                return
+
+            # --- Smart Assistant Phase 1: Adaptive Ranking, Semantic Index, Telegram Brief ---
+            if req_path == "/api/ranker/feedback":
+                import adaptive_ranker
+                item_id = _clean_str(payload, "item_id")
+                action = _clean_str(payload, "action")
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                    it_obj = next((x for x in (cur_data.get("atomic_items") or []) if x.get("id") == item_id), {})
+                    adaptive_ranker.record_feedback(
+                        action,
+                        item_id=item_id,
+                        pillar_id=_clean_str(payload, "pillar_id") or str(it_obj.get("pillar_id") or ""),
+                        platform=_clean_str(payload, "platform") or str(it_obj.get("platform") or ""),
+                        terms=payload.get("terms") if isinstance(payload.get("terms"), list) else list(it_obj.get("matched_terms") or []),
+                        title=str(it_obj.get("title") or _clean_str(payload, "title")),
+                        root=ROOT,
+                    )
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "🧠 تم تحديث ذوق المساعد الذكي بناءً على تقييمك.", "data": data})
+                return
+
+            if req_path == "/api/ranker/reset":
+                import adaptive_ranker
+                with STATE_LOCK:
+                    adaptive_ranker.reset_profile(root=ROOT)
+                    data = sync_static_dashboard()
+                self.send_json({"ok": True, "message": "تمت إعادة ضبط ذاكرة الترتيب التكيّفي.", "data": data})
+                return
+
+            if req_path == "/api/semantic/index":
+                import semantic_index
+                max_new = _parse_nonneg_int(payload.get("max_new", 25), "max_new", 25) or 25
+                max_new = max(1, min(max_new, 60))
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                res = semantic_index.index_documents(cur_data, max_new=max_new, root=ROOT)
+                with STATE_LOCK:
+                    res["data"] = sync_static_dashboard()
+                self.send_json(res)
+                return
+
+            if req_path == "/api/brief/send_telegram":
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                text = str(((cur_data.get("morning_brief") or {}).get("telegram_text")) or "").strip()
+                if not text:
+                    raise ValueError("لا يوجد ملخص صباحي جاهز للإرسال.")
+                res = send_telegram(text)
+                self.send_json({"ok": True, "message": "✅ تم إرسال ملخص الصباح إلى Telegram.", "result": res})
+                return
+
+            if req_path == "/api/copilot/ask":
+                import copilot
+                question = _clean_str(payload, "question")
+                history = payload.get("history") if isinstance(payload.get("history"), list) else []
+                with STATE_LOCK:
+                    cur_data = collect_data()
+                res = copilot.ask_copilot(
+                    question,
+                    history,
+                    cur_data,
+                    call_llm_fn=call_llm,
+                    root=ROOT,
+                )
+                self.send_json(res)
                 return
 
             self.send_json({"error": "Not found"}, status=404)

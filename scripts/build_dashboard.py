@@ -703,6 +703,28 @@ def collect_data() -> dict[str, Any]:
         extract_atomic_items(digests, items_state),
         accounts_cfg.get("muted_accounts", []),
     )
+    for _it in atomic_items:
+        _st = items_state.get(_it.get("id", ""), {})
+        if isinstance(_st, dict):
+            if "pinned" in _st:
+                _it["pinned"] = bool(_st.get("pinned"))
+            if "unarchived" in _st:
+                _it["unarchived"] = bool(_st.get("unarchived"))
+
+    try:
+        import topic_engine
+        _topic_bundle = topic_engine.enrich_items_and_build_dossiers(
+            atomic_items,
+            drafts=drafts,
+            root=ROOT,
+        )
+    except Exception:
+        _topic_bundle = {
+            "pillars": [],
+            "dossiers": [],
+            "editorial_calendar": {"week_id": "", "start_date": "", "end_date": "", "today": "", "is_upcoming": False, "slots": []},
+            "archive_policy": {"enabled": True, "after_days": 7, "min_signal_score": 55, "archived_count": 0},
+        }
     growth_metrics = load_growth_metrics()
     papers = load_downloaded_papers()
     public_settings = load_public_settings()
@@ -734,6 +756,72 @@ def collect_data() -> dict[str, Any]:
     except Exception:
         ledger_summary = {"total": 0, "processed": 0, "retry_pending": 0, "quarantined": 0, "discovered": 0, "sources": []}
 
+    # Propagate pinned / unarchived flags from state/items_state.json
+    for _it in atomic_items:
+        _st = items_state.get(_it.get("id", ""), {})
+        if isinstance(_st, dict):
+            _it["pinned"] = bool(_st.get("pinned", False))
+            _it["unarchived"] = bool(_st.get("unarchived", False))
+        else:
+            _it["pinned"] = False
+            _it["unarchived"] = False
+
+    try:
+        import topic_engine
+        topic_bundle = topic_engine.enrich_items_and_build_dossiers(atomic_items, drafts=drafts, root=ROOT)
+    except Exception:
+        topic_bundle = {
+            "pillars": [],
+            "dossiers": [],
+            "editorial_calendar": {"week_id": "", "start_date": "", "end_date": "", "today": "", "is_upcoming": False, "slots": []},
+            "archive_policy": {"enabled": True, "after_days": 7, "min_signal_score": 55, "archived_count": 0},
+        }
+
+    # Phase 1 Smart Assistant: Adaptive Ranking + Morning Brief + Semantic cache stats
+    try:
+        import adaptive_ranker
+        ranking_profile = adaptive_ranker.apply_adaptive_ranking(atomic_items, root=ROOT)
+    except Exception:
+        ranking_profile = {"updated_at": "", "total_events": 0, "dismissed_count": 0, "pillars": [], "platforms": [], "terms": [], "recent_events": []}
+
+    try:
+        import semantic_index
+        semantic_stats = semantic_index.get_cache_stats(root=ROOT)
+    except Exception:
+        semantic_stats = {"model": "gemini-embedding-001", "updated_at": "", "cached_vectors": 0, "gemini_key_configured": False}
+
+    try:
+        import copilot as _cp_nudges
+        import decisions_service as _ds_nudges
+        _dec_list = _ds_nudges.list_decisions()
+    except Exception:
+        _dec_list = []
+
+    _brief_input = {
+        "atomic_items": atomic_items,
+        "editorial_calendar": topic_bundle.get("editorial_calendar", {}),
+        "inbox": inbox,
+    }
+    try:
+        import adaptive_ranker as _ar_brief
+        morning_brief = _ar_brief.build_morning_brief(_brief_input)
+    except Exception:
+        morning_brief = {"generated_at": "", "actions": [], "telegram_text": ""}
+
+    try:
+        import copilot as _cp_nudges
+        proactive_nudges = _cp_nudges.compute_proactive_nudges(
+            {
+                "dossiers": topic_bundle["dossiers"],
+                "drafts": drafts,
+                "inbox": inbox,
+                "playbooks": playbooks,
+            },
+            decisions=_dec_list,
+        )
+    except Exception:
+        proactive_nudges = []
+
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "accounts_config": accounts_cfg,
@@ -744,11 +832,22 @@ def collect_data() -> dict[str, Any]:
         "growth_metrics": growth_metrics,
         "papers": papers,
         "ledger_summary": ledger_summary,
+        "pillars": topic_bundle["pillars"],
+        "dossiers": topic_bundle["dossiers"],
+        "editorial_calendar": topic_bundle["editorial_calendar"],
+        "archive_policy": topic_bundle["archive_policy"],
+        "ranking_profile": ranking_profile,
+        "semantic_stats": semantic_stats,
+        "morning_brief": morning_brief,
+        "proactive_nudges": proactive_nudges,
         "stats": {
             "digests": len(digests),
-            "atomic_unread": sum(1 for a in atomic_items if not a.get("read")),
+            "atomic_unread": sum(1 for a in atomic_items if not a.get("read") and not a.get("auto_archived")),
             "atomic_starred": sum(1 for a in atomic_items if a.get("starred")),
+            "atomic_archived": sum(1 for a in atomic_items if a.get("auto_archived")),
             "atomic_total": len(atomic_items),
+            "dossiers": len(topic_bundle["dossiers"]),
+            "dossiers_hot": sum(1 for d in topic_bundle["dossiers"] if d.get("status") == "hot"),
             "weekly": len(weekly),
             "playbooks": len(playbooks),
             "open_inbox": sum(1 for i in inbox if i.get("status", "open") == "open"),

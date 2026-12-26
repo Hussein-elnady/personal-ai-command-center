@@ -9,9 +9,11 @@ import {
   Sun,
   Moon,
   RefreshCw,
+  Sparkles,
 } from "lucide-react";
 import { apiGet, apiPost } from "./api";
 import SearchModal from "./components/SearchModal";
+import CopilotDrawer from "./components/CopilotDrawer";
 import TodayView from "./views/TodayView";
 import IntelView from "./views/IntelView";
 import StudioView from "./views/StudioView";
@@ -26,6 +28,7 @@ export default function App() {
   const [subTab, setSubTab] = useState("overview");
   const [theme, setTheme] = useState(() => localStorage.getItem("cc_theme") || "dark");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
   const [toast, setToast] = useState("");
   const [syncStatus, setSyncStatus] = useState({ state: "idle" });
   const [now, setNow] = useState(() => new Date());
@@ -239,6 +242,13 @@ export default function App() {
             <span className="kbd">Ctrl + K</span>
           </button>
           <div className="topbar-actions">
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => setCopilotOpen(true)}
+              title="افتح المساعد التنفيذي (Copilot)"
+            >
+              <Sparkles size={14} /> اسأل Copilot
+            </button>
             <span className="badge badge-accent" title="متزامن تلقائيًا مع التاريخ والوقت الحالي">
               📅 {formattedDate} • {formattedTime}
             </span>
@@ -324,6 +334,13 @@ export default function App() {
       </div>
 
       <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} onNavigate={navigate} />
+      <CopilotDrawer
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
+        onNavigate={navigate}
+        onNotify={notify}
+        onRefresh={loadData}
+      />
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

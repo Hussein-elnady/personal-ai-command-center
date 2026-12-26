@@ -1,13 +1,33 @@
 import React from "react";
 
 function renderInline(text) {
-  const parts = String(text || "").split(/(\*\*[^*]+\*\*|`[^`]+`|https?:\/\/[^\s)]+)/g);
+  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\((?:https?:\/\/|\/|[a-zA-Z0-9_.-]+\/)[^)\s]+\)|\*[^*\n]+\*|https?:\/\/[^\s)]+)/g;
+  const parts = String(text || "").split(tokenRe);
   return parts.map((part, idx) => {
-    if (part.startsWith("**") && part.endsWith("**")) {
+    if (!part) return null;
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return <strong key={idx}>{part.slice(2, -2)}</strong>;
     }
-    if (part.startsWith("`") && part.endsWith("`")) {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    const mdLink = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (mdLink) {
+      const [, label, href] = mdLink;
+      const isExt = /^https?:\/\//.test(href);
+      return (
+        <a
+          key={idx}
+          href={href}
+          target={isExt ? "_blank" : undefined}
+          rel={isExt ? "noopener noreferrer" : undefined}
+        >
+          {label}
+        </a>
+      );
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return <em key={idx}>{part.slice(1, -1)}</em>;
     }
     if (/^https?:\/\//.test(part)) {
       return (
